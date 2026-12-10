@@ -1,0 +1,46 @@
+{
+  "name": "magpie-opencode-acp-auth",
+  "version": "0.1.0",
+  "description": "Magpie provider plugin bridging local OpenCode CLI over ACP (opencode acp) with Google AI plan auth",
+  "type": "module",
+  "main": "./opencode.mjs",
+  "exports": {
+    ".": "./opencode2.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "opencode.mjs",
+    "opencode2.mjs",
+    "mcp-server.mjs",
+    "lib/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/anthropic.test.mjs test/opencode-cli.test.mjs test/bridge-mock.test.mjs",
+    "test:live": "node test/live-e2e.mjs"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "opencode-plugin",
+    "acp",
+    "gemini"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/moneypiaorui/magpie-opencode-acp-auth.git"
+  },
+  "homepage": "https://github.com/moneypiaorui/magpie-opencode-acp-auth#readme",
+  "bugs": {
+    "url": "https://github.com/moneypiaorui/magpie-opencode-acp-auth/issues"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "magpie": {
+    "maxConcurrency": 16
+  }
+}
