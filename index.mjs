@@ -115,6 +115,9 @@ async function pruneIdleSessions() {
       void proc.stop()
     }
   }
+}
+
+async function evictOldestIdleIfFull() {
   while (sessionPool.size >= MAX_POOL_SIZE) {
     let oldestKey = null
     let oldestTime = Infinity
@@ -226,6 +229,11 @@ function streamResponse(sse, body, rawModel) {
 }
 
 export async function resetBridgeStateForTests() {
+  if (warmingPromise) {
+    try {
+      await warmingPromise
+    } catch {}
+  }
   for (const [, proc] of [...sessionPool]) {
     await proc.stop()
   }
@@ -435,6 +443,7 @@ export async function OpencodeAcpBridgePlugin() {
                   sessionPool.delete(convKey)
                   await existing.stop()
                 }
+                await evictOldestIdleIfFull()
 
                 const proc = new OpencodeAcpSession({
                   cliPath,

@@ -137,6 +137,10 @@ function controlRequest(payload) {
     socket.on("data", chunk => {
       if (request.settled) return
       buffer += chunk
+      if (buffer.length > MAX_MESSAGE_BYTES) {
+        finish(failure())
+        return
+      }
       const newline = buffer.indexOf("\n")
       if (newline < 0) return
       let line = buffer.slice(0, newline)

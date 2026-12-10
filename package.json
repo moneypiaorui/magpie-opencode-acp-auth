@@ -17,7 +17,10 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node --test test/anthropic.test.mjs test/opencode-cli.test.mjs test/bridge-mock.test.mjs",
+    "test": "node --test test/anthropic.test.mjs test/opencode-cli.test.mjs test/opencode2.test.mjs test/mcp-server.test.mjs test/acp-session.test.mjs test/bridge-mock.test.mjs",
+    "test:unit": "node --test test/anthropic.test.mjs test/opencode-cli.test.mjs test/opencode2.test.mjs",
+    "test:integration": "node --test test/mcp-server.test.mjs test/acp-session.test.mjs test/bridge-mock.test.mjs",
+    "test:coverage": "node --test --experimental-test-coverage test/anthropic.test.mjs test/opencode-cli.test.mjs test/opencode2.test.mjs test/mcp-server.test.mjs test/acp-session.test.mjs test/bridge-mock.test.mjs",
     "test:live": "node test/live-e2e.mjs"
   },
   "keywords": [

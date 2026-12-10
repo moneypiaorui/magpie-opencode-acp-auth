@@ -1,31 +1,43 @@
 import { describe, it } from "node:test"
+import { spawn } from "node:child_process"
 import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import {
   applySystemProxyEnv,
+  catalogCachePath,
   cleanModelName,
   createIsolatedWorkspace,
   FALLBACK_MODELS,
+  findOpencodeCli,
   formatRpcError,
+  killProcessTree,
+  killProcessTreeSync,
   parseAuthList,
   parseWinSystemProxy,
+  probeAcpCatalog,
+  probeAuth,
+  readCachedCatalog,
   removeDirSafe,
   removeDirSyncSafe,
   resolveCmdShim,
   stripAnsi,
+  writeCachedCatalog,
 } from "../lib/opencode-cli.mjs"
-import opencode2Default, { fieldsOf, packageOf, pluginsOf, setup } from "../opencode2.mjs"
 import * as opencodeV1 from "../opencode.mjs"
+import { MOCK_ACP_PATH, withEnv, withTempDir } from "./helpers/test-utils.mjs"
 
-describe("lib/opencode-cli.mjs & opencode2.mjs", () => {
-  it("strips ANSI codes, cleans model names, and formats JSON-RPC errors with data payloads", () => {
+describe("lib/opencode-cli.mjs & opencode.mjs", () => {
+  it("strips ANSI codes, cleans model names, and formats JSON-RPC errors across all payload shapes", () => {
     assert.equal(stripAnsi("\x1b[32mGoogle AI Plan\x1b[0m"), "Google AI Plan")
+    assert.equal(stripAnsi(null), "")
     assert.equal(cleanModelName("Google AI Plan / Gemini 4 Neon", "gemini-4-neon"), "Gemini 4 Neon")
     assert.equal(cleanModelName("Gemini 4 Carbon", "gemini-4-carbon"), "Gemini 4 Carbon")
     assert.equal(cleanModelName("", "gemini-4-hydrogen"), "gemini-4-hydrogen")
 
+    assert.equal(formatRpcError(null), "ACP error")
+    assert.equal(formatRpcError("raw failure"), "raw failure")
     assert.equal(
       formatRpcError({
         code: -32603,
@@ -33,6 +45,22 @@ describe("lib/opencode-cli.mjs & opencode2.mjs", () => {
         data: { message: "RESOURCE_EXHAUSTED: quota exceeded" },
       }),
       "Internal error: RESOURCE_EXHAUSTED: quota exceeded",
+    )
+    assert.equal(
+      formatRpcError({
+        code: -32603,
+        message: "Internal error",
+        data: { error: "Upstream 503" },
+      }),
+      "Internal error: Upstream 503",
+    )
+    assert.equal(
+      formatRpcError({
+        code: -32603,
+        message: "Internal error",
+        data: { code: "ECONNRESET" },
+      }),
+      "Internal error: {\"code\":\"ECONNRESET\"}",
     )
     assert.equal(
       formatRpcError({
@@ -51,6 +79,7 @@ describe("lib/opencode-cli.mjs & opencode2.mjs", () => {
       "Duplicate error",
     )
     assert.equal(FALLBACK_MODELS.length, 5)
+    assert.equal(typeof opencodeV1.default?.server, "function")
   })
 
   it("parses opencode auth list output accurately", () => {
@@ -73,17 +102,21 @@ describe("lib/opencode-cli.mjs & opencode2.mjs", () => {
     assert.equal(empty.email, "")
   })
 
-  it("parses Windows WinINET system proxy settings and injects proxy env without clobbering user env", () => {
+  it("parses Windows WinINET system proxy settings (including ProxyOverride & schemes) and injects proxy env safely", () => {
+    assert.equal(parseWinSystemProxy(""), null)
+    assert.equal(parseWinSystemProxy("ProxyEnable REG_DWORD 0x1\n"), null)
+
     const regSingle = [
       "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
       "    ProxyEnable    REG_DWORD    0x1",
-      "    ProxyServer    REG_SZ    127.0.0.1:7897",
+      "    ProxyServer    REG_SZ    http://127.0.0.1:7897",
+      "    ProxyOverride  REG_SZ    *.corp.local;10.0.0.1;<local>",
     ].join("\r\n")
     const parsedSingle = parseWinSystemProxy(regSingle)
     assert.deepEqual(parsedSingle, {
       httpProxy: "http://127.0.0.1:7897",
       httpsProxy: "http://127.0.0.1:7897",
-      noProxy: "127.0.0.1,localhost,::1",
+      noProxy: "*.corp.local,10.0.0.1,127.0.0.1,localhost,::1",
     })
 
     const regDisabled = regSingle.replace("0x1", "0x0")
@@ -103,16 +136,19 @@ describe("lib/opencode-cli.mjs & opencode2.mjs", () => {
     const injected = applySystemProxyEnv({ PATH: "/bin" }, parsedSingle)
     assert.equal(injected.HTTPS_PROXY, "http://127.0.0.1:7897")
     assert.equal(injected.HTTP_PROXY, "http://127.0.0.1:7897")
-    assert.equal(injected.NO_PROXY, "127.0.0.1,localhost,::1")
+    assert.ok(injected.NO_PROXY.includes("127.0.0.1"))
 
     const preserved = { HTTPS_PROXY: "http://custom:9999" }
     assert.equal(applySystemProxyEnv(preserved, parsedSingle), preserved)
+
+    const preservedLower = { http_proxy: "http://lower:8888" }
+    assert.equal(applySystemProxyEnv(preservedLower, parsedSingle), preservedLower)
 
     const optedOut = { OPENCODE_ACP_NO_SYSTEM_PROXY: "1" }
     assert.equal(applySystemProxyEnv(optedOut, parsedSingle), optedOut)
   })
 
-  it("resolves Windows .cmd shims when target opencode.exe exists", () => {
+  it("resolves OPENCODE_ACP_BIN and Windows .cmd shims (including missing/broken shim fallbacks)", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "oc-shim-test-"))
     try {
       const targetDir = path.join(tmp, "node_modules", "opencode-win32-x64", "bin")
@@ -122,18 +158,27 @@ describe("lib/opencode-cli.mjs & opencode2.mjs", () => {
       const shim = path.join(tmp, "opencode.cmd")
       fs.writeFileSync(shim, `@ECHO off\r\n"%~dp0\\node_modules\\opencode-win32-x64\\bin\\opencode.exe" %*\r\n`)
 
+      const brokenShim = path.join(tmp, "broken.cmd")
+      fs.writeFileSync(brokenShim, `@ECHO off\r\n"%~dp0\\missing\\opencode.exe" %*\r\n`)
+
       if (process.platform === "win32") {
         assert.equal(path.normalize(resolveCmdShim(shim)), path.normalize(fakeExe))
+        assert.equal(resolveCmdShim(brokenShim), brokenShim)
+        assert.equal(resolveCmdShim(path.join(tmp, "nonexistent.cmd")), path.join(tmp, "nonexistent.cmd"))
       } else {
         assert.equal(resolveCmdShim(shim), shim)
       }
+
+      await withEnv({ OPENCODE_ACP_BIN: MOCK_ACP_PATH }, () => {
+        assert.equal(findOpencodeCli(), MOCK_ACP_PATH)
+      })
     } finally {
       removeDirSyncSafe(tmp)
     }
     assert.equal(fs.existsSync(tmp), false)
   })
 
-  it("creates isolated workspaces with strict tool sandboxing and cleans them up asynchronously", async () => {
+  it("creates isolated workspaces with strict tool sandboxing and cleans them up safely", async () => {
     const dir = createIsolatedWorkspace("Custom system instructions")
     try {
       const cfgPath = path.join(dir, "opencode.json")
@@ -145,61 +190,120 @@ describe("lib/opencode-cli.mjs & opencode2.mjs", () => {
       })
       assert.equal(cfg.skills, false)
       assert.equal(cfg.agent.build.prompt, "Custom system instructions")
+
+      const noInstrDir = createIsolatedWorkspace("")
+      try {
+        const cfg2 = JSON.parse(fs.readFileSync(path.join(noInstrDir, "opencode.json"), "utf8"))
+        assert.match(cfg2.agent.build.prompt, /helpful AI assistant/)
+      } finally {
+        await removeDirSafe(noInstrDir)
+      }
     } finally {
       await removeDirSafe(dir)
+      await removeDirSafe(null)
+      removeDirSyncSafe(null)
     }
     assert.equal(fs.existsSync(dir), false)
   })
 
-  it("exposes a valid OpenCode 1.x/2.x & Magpie plugin surface via opencode.mjs and opencode2.mjs", async () => {
-    assert.equal(opencode2Default.id, "magpie-opencode-acp-auth")
-    const fns = pluginsOf(opencodeV1)
-    assert.equal(fns.length, 1)
-    assert.equal(packageOf("@ai-sdk/anthropic"), "aisdk:@ai-sdk/anthropic@ai-v6")
-    assert.equal(fieldsOf([]), undefined)
+  it("probes auth status, discovers Google AI plan models via probeAcpCatalog, and handles disk catalog cache TTL/corruption", async () => {
+    await withTempDir("oc-cli-probe-", async dir => {
+      const cacheFile = path.join(dir, "nested", "catalog.json")
 
-    const updatedMethods = []
-    const addedProviders = []
-    const sdkHooks = []
-    const teardown = await setup({
-      directory: process.cwd(),
-      worktree: process.cwd(),
-      integration: {
-        transform: async fn => {
-          fn({
-            update: () => {},
-            method: {
-              update: spec => updatedMethods.push(spec),
-            },
+      await withEnv(
+        {
+          OPENCODE_ACP_CATALOG_CACHE: cacheFile,
+          MOCK_ACP_SIGNED_OUT: null,
+          MOCK_ACP_AUTH_STDERR_FAIL: null,
+          MOCK_ACP_CATALOG_FAIL: null,
+        },
+        async () => {
+          assert.equal(catalogCachePath(), cacheFile)
+          assert.equal(readCachedCatalog(), null)
+
+          // Signed-in probeAuth
+          const okAuth = await probeAuth(MOCK_ACP_PATH)
+          assert.equal(okAuth.signedIn, true)
+          assert.equal(okAuth.email, "test-user@example.com")
+
+          // Signed-out probeAuth
+          await withEnv({ MOCK_ACP_SIGNED_OUT: "1" }, async () => {
+            const outAuth = await probeAuth(MOCK_ACP_PATH)
+            assert.equal(outAuth.signedIn, false)
           })
-        },
-        connection: { active: async () => undefined },
-      },
-      credential: {
-        get: async () => undefined,
-        set: async () => {},
-      },
-      provider: {
-        transform: async fn => {
-          fn({
-            add: spec => addedProviders.push(spec),
+
+          // CLI stderr error probeAuth
+          await withEnv({ MOCK_ACP_AUTH_STDERR_FAIL: "1" }, async () => {
+            const errAuth = await probeAuth(MOCK_ACP_PATH)
+            assert.equal(errAuth.signedIn, false)
+            assert.match(errAuth.error, /keyring locked/)
           })
+
+          // probeAcpCatalog filters strictly to google-ai-plan/* and probes per-model efforts
+          const models = await probeAcpCatalog(MOCK_ACP_PATH)
+          assert.deepEqual(
+            models.map(m => m.id),
+            ["gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite", "gemini-no-effort"],
+          )
+          assert.deepEqual(models.find(m => m.id === "gemini-3.5-flash-lite").efforts, [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+          ])
+          assert.deepEqual(models.find(m => m.id === "gemini-no-effort").efforts, [])
+
+          // Failed probeAcpCatalog rejects cleanly and cleans up temp workspace
+          await withEnv({ MOCK_ACP_CATALOG_FAIL: "1" }, async () => {
+            await assert.rejects(() => probeAcpCatalog(MOCK_ACP_PATH), /Catalog probe failed/)
+          })
+
+          // Disk catalog cache write, read, expiry, version mismatch, and corrupt JSON
+          writeCachedCatalog(models, "user@example.com")
+          const cached = readCachedCatalog()
+          assert.equal(cached.email, "user@example.com")
+          assert.equal(cached.models.length, 4)
+
+          // Expired cache (> 24h)
+          fs.writeFileSync(
+            cacheFile,
+            JSON.stringify({ version: 1, fetchedAt: Date.now() - 25 * 60 * 60 * 1000, models }),
+          )
+          assert.equal(readCachedCatalog(), null)
+
+          // Wrong version
+          fs.writeFileSync(cacheFile, JSON.stringify({ version: 99, fetchedAt: Date.now(), models }))
+          assert.equal(readCachedCatalog(), null)
+
+          // Corrupt JSON
+          fs.writeFileSync(cacheFile, "{not-valid-json")
+          assert.equal(readCachedCatalog(), null)
         },
-        reload: async () => {},
-      },
-      aisdk: {
-        hook: async (name, fn, opts) => {
-          sdkHooks.push({ name, fn, opts })
-        },
-      },
+      )
     })
-    assert.equal(typeof teardown, "function")
-    assert.equal(updatedMethods.length, 1)
-    assert.equal(updatedMethods[0].integrationID, "opencode-acp")
-    assert.equal(addedProviders.length, 1)
-    assert.equal(addedProviders[0].info.id, "opencode-acp")
-    assert.equal(sdkHooks.length, 1)
-    assert.equal(sdkHooks[0].opts.providerID, "opencode-acp")
-    teardown()
+  })
+
+  it("terminates spawned child processes cleanly via killProcessTree and killProcessTreeSync", async () => {
+    // No-op on invalid PIDs
+    await killProcessTree(null)
+    await killProcessTree(-5)
+    killProcessTreeSync(null)
+    killProcessTreeSync(0)
+
+    const sleeper1 = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      stdio: "ignore",
+      windowsHide: true,
+    })
+    const exit1 = new Promise(resolve => sleeper1.once("close", resolve))
+    await killProcessTree(sleeper1.pid)
+    await exit1
+
+    const sleeper2 = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      stdio: "ignore",
+      windowsHide: true,
+    })
+    const exit2 = new Promise(resolve => sleeper2.once("close", resolve))
+    killProcessTreeSync(sleeper2.pid)
+    await exit2
   })
 })

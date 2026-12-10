@@ -12,6 +12,10 @@ function recordLog(entry) {
 }
 
 if (args[0] === "auth" && args[1] === "list") {
+  if (process.env.MOCK_ACP_AUTH_STDERR_FAIL === "1") {
+    process.stderr.write("Fatal: keyring locked\n")
+    process.exit(2)
+  }
   if (process.env.MOCK_ACP_SIGNED_OUT === "1") {
     process.stdout.write("┌  Credentials\n│  No credentials stored\n└\n")
     process.exit(0)
@@ -28,9 +32,29 @@ if (args[0] !== "acp") {
 const MODELS = [
   { value: "google-ai-plan/gemini-4-neon", name: "Google AI Plan / Gemini 4 Neon" },
   { value: "google-ai-plan/gemini-4-carbon", name: "Google AI Plan / Gemini 4 Carbon" },
+  { value: "google-ai-plan/gemini-3.5-flash-lite", name: "Google AI Plan / Gemini 3.5 Flash Lite" },
+  { value: "google-ai-plan/gemini-no-effort", name: "Google AI Plan / Gemini No Effort" },
+  { value: "openai/gpt-5", name: "OpenAI / GPT-5" },
 ]
 
 function effortOptionsFor(modelValue, currentValue = "high") {
+  if (modelValue.endsWith("gemini-no-effort")) {
+    return null
+  }
+  if (modelValue.endsWith("gemini-3.5-flash-lite")) {
+    const opts = [
+      { value: "minimal", name: "Minimal" },
+      { value: "low", name: "Low" },
+      { value: "medium", name: "Medium" },
+      { value: "high", name: "High" },
+    ]
+    return {
+      id: "effort",
+      category: "thought_level",
+      currentValue: opts.some(o => o.value === currentValue) ? currentValue : "high",
+      options: opts,
+    }
+  }
   const opts = modelValue.endsWith("gemini-4-carbon")
     ? [
         { value: "low", name: "Low" },
@@ -46,9 +70,22 @@ function effortOptionsFor(modelValue, currentValue = "high") {
   return {
     id: "effort",
     category: "thought_level",
-    currentValue,
+    currentValue: opts.some(o => o.value === currentValue) ? currentValue : "high",
     options: opts,
   }
+}
+
+function buildConfigOptions(modelValue, effortValue) {
+  const list = [
+    {
+      id: "model",
+      currentValue: modelValue,
+      options: MODELS,
+    },
+  ]
+  const effortOpt = effortOptionsFor(modelValue, effortValue)
+  if (effortOpt) list.push(effortOpt)
+  return list
 }
 
 let currentModel = "google-ai-plan/gemini-4-neon"
@@ -123,11 +160,27 @@ async function startMcpServer(serverSpec) {
   await refreshMcpTools()
 }
 
-function stopMcpServer() {
+async function stopMcpServer() {
   if (!mcpChild) return
-  try { mcpChild.stdin.end() } catch {}
-  try { mcpChild.kill() } catch {}
+  const child = mcpChild
   mcpChild = null
+  for (const [, w] of mcpWaiters) {
+    w.reject(new Error("MCP server stopped"))
+  }
+  mcpWaiters.clear()
+  if (child.exitCode !== null || child.signalCode !== null) return
+  const closed = new Promise(resolve => child.once("close", resolve))
+  try {
+    child.stdin.end()
+  } catch {}
+  const killTimer = setTimeout(() => {
+    try { child.kill() } catch {}
+  }, 250)
+  try {
+    await closed
+  } finally {
+    clearTimeout(killTimer)
+  }
 }
 
 function sendThought(sessionId, text) {
@@ -162,6 +215,9 @@ async function handlePrompt(id, params) {
   const sessionId = params.sessionId
   const parts = Array.isArray(params.prompt) ? params.prompt : []
   const promptText = parts.map(p => (p.type === "text" ? p.text : `[${p.type}:${p.mimeType || ""}]`)).join("\n")
+  const activePromptText = promptText.includes("[Current Turn]\n")
+    ? promptText.split("[Current Turn]\n").pop()
+    : promptText
   recordLog({
     event: "session_prompt",
     sessionId,
@@ -171,7 +227,21 @@ async function handlePrompt(id, params) {
     tools: latestTools.map(t => t.name),
   })
 
-  if (promptText.includes("[TEST:ERROR_401]")) {
+  if (activePromptText.includes("[TEST:CRASH_PRE_STREAM]")) {
+    await stopMcpServer()
+    process.stderr.write("Simulated fatal pre-stream crash\n")
+    process.exit(137)
+  }
+
+  if (activePromptText.includes("[TEST:CRASH_MID_STREAM]")) {
+    sendText(sessionId, "Partial output before process crash...")
+    await new Promise(r => setTimeout(r, 25))
+    await stopMcpServer()
+    process.stderr.write("Simulated mid-stream crash\n")
+    process.exit(139)
+  }
+
+  if (activePromptText.includes("[TEST:ERROR_401]")) {
     sendAcp({
       jsonrpc: "2.0",
       id,
@@ -180,7 +250,7 @@ async function handlePrompt(id, params) {
     return
   }
 
-  if (promptText.includes("[TEST:ERROR_429_RPC_DATA]")) {
+  if (activePromptText.includes("[TEST:ERROR_429_RPC_DATA]")) {
     sendAcp({
       jsonrpc: "2.0",
       id,
@@ -193,7 +263,32 @@ async function handlePrompt(id, params) {
     return
   }
 
-  if (promptText.includes("[TEST:ERROR_400]")) {
+  if (activePromptText.includes("[TEST:RETRY_NOTICE_ERROR]")) {
+    sendAcp({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: "session_info_update",
+          _meta: {
+            "opencode/retry": {
+              message: "429 Too Many Requests: retry-after: 12",
+            },
+          },
+        },
+      },
+    })
+    await new Promise(r => setTimeout(r, 10))
+    sendAcp({
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32603, message: "Internal error" },
+    })
+    return
+  }
+
+  if (activePromptText.includes("[TEST:ERROR_400]")) {
     sendAcp({
       jsonrpc: "2.0",
       id,
@@ -205,7 +300,7 @@ async function handlePrompt(id, params) {
     return
   }
 
-  if (promptText.includes("[TEST:ERROR_MID_STREAM]")) {
+  if (activePromptText.includes("[TEST:ERROR_MID_STREAM]")) {
     sendText(sessionId, "Partial stream before failure...")
     await new Promise(r => setTimeout(r, 20))
     sendAcp({
@@ -216,7 +311,20 @@ async function handlePrompt(id, params) {
     return
   }
 
-  if (promptText.includes("[TEST:SLOW_CANCEL]")) {
+  if (activePromptText.includes("[TEST:MAX_TOKENS]")) {
+    sendText(sessionId, "Truncated output hitting token ceiling")
+    sendAcp({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        stopReason: "max_tokens",
+        usage: { inputTokens: 22, outputTokens: 64 },
+      },
+    })
+    return
+  }
+
+  if (activePromptText.includes("[TEST:SLOW_CANCEL]") || activePromptText.includes("[TEST:SLOW_HOLD]")) {
     sendText(sessionId, "Starting long task...")
     await new Promise(resolve => {
       cancelWaiter = resolve
@@ -229,7 +337,25 @@ async function handlePrompt(id, params) {
     return
   }
 
-  if (promptText.includes("[TEST:PARALLEL_TOOLS]")) {
+  if (activePromptText.includes("[TEST:UNKNOWN_CLIENT_RPC]")) {
+    const rpcId = 8801
+    const waiters = new Map()
+    globalThis.__clientRpcWaiters = waiters
+    const rpcResp = await new Promise(resolve => {
+      waiters.set(rpcId, resolve)
+      sendAcp({
+        jsonrpc: "2.0",
+        id: rpcId,
+        method: "client/unsupported_feature",
+        params: { foo: "bar" },
+      })
+    })
+    sendText(sessionId, `CLIENT_RPC_ERR code=${rpcResp?.error?.code} msg=${rpcResp?.error?.message || ""}`)
+    sendAcp({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } })
+    return
+  }
+
+  if (activePromptText.includes("[TEST:PARALLEL_TOOLS]")) {
     sendThought(sessionId, "Planning parallel tool calls.")
     sendText(sessionId, "Reading two items.")
     const [resA, resB] = await Promise.all([
@@ -254,7 +380,7 @@ async function handlePrompt(id, params) {
     return
   }
 
-  if (promptText.includes("[TEST:STAGGERED_TOOLS]")) {
+  if (activePromptText.includes("[TEST:STAGGERED_TOOLS]")) {
     sendText(sessionId, "Calling staggered tools.")
     const p1 = mcpRpc("tools/call", { name: "FirstTool", arguments: { step: 1 } })
     // Wait > TOOL_BATCH_WINDOW_MS (30ms) so FirstTool flushes and turn.sse becomes null
@@ -272,36 +398,53 @@ async function handlePrompt(id, params) {
     return
   }
 
-  if (promptText.includes("[TEST:PERMISSION_CHECK]")) {
-    // Verify bridge approves bridge_AllowedTool and rejects bash
+  if (activePromptText.includes("[TEST:PERMISSION_CHECK]")) {
     const permBridgeId = 9001
     const permBashId = 9002
+    const permColonId = 9003
+    const permEmptyOptsId = 9004
     const permWaiters = new Map()
     globalThis.__permWaiters = permWaiters
-    const askPerm = (permId, toolName) =>
+    const askPerm = (permId, params) =>
       new Promise(resolve => {
         permWaiters.set(permId, resolve)
         sendAcp({
           jsonrpc: "2.0",
           id: permId,
           method: "session/request_permission",
-          params: {
-            sessionId,
-            toolCall: { name: toolName },
-            options: [
-              { optionId: "allow", kind: "allow_once" },
-              { optionId: "deny", kind: "reject_once" },
-            ],
-          },
+          params: { sessionId, ...params },
         })
       })
-    const [rAllowed, rBash] = await Promise.all([
-      askPerm(permBridgeId, "bridge_AllowedTool"),
-      askPerm(permBashId, "bash"),
+    const [rAllowed, rBash, rColon, rEmpty] = await Promise.all([
+      askPerm(permBridgeId, {
+        toolCall: { name: "bridge_AllowedTool" },
+        options: [
+          { optionId: "allow", kind: "allow_once" },
+          { optionId: "deny", kind: "reject_once" },
+        ],
+      }),
+      askPerm(permBashId, {
+        toolCall: { name: "bash" },
+        options: [
+          { optionId: "allow", kind: "allow_once" },
+          { optionId: "deny", kind: "reject_once" },
+        ],
+      }),
+      askPerm(permColonId, {
+        toolCall: { title: "bridge:AllowedTool" },
+        options: [
+          { optionId: "always", kind: "allow_always" },
+          { optionId: "never", kind: "reject_always" },
+        ],
+      }),
+      askPerm(permEmptyOptsId, {
+        permission: "unknown_perm",
+        options: [],
+      }),
     ])
     sendText(
       sessionId,
-      `PERM allowed=${rAllowed?.outcome?.optionId} bash=${rBash?.outcome?.optionId}`,
+      `PERM allowed=${rAllowed?.outcome?.optionId} bash=${rBash?.outcome?.optionId} colon=${rColon?.outcome?.optionId} empty=${rEmpty?.outcome?.outcome}`,
     )
     sendAcp({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } })
     return
@@ -331,8 +474,23 @@ async function handleAcpMessage(msg) {
     return
   }
 
+  if (Object.hasOwn(msg, "id") && !msg.method && globalThis.__clientRpcWaiters?.has(msg.id)) {
+    const resolve = globalThis.__clientRpcWaiters.get(msg.id)
+    globalThis.__clientRpcWaiters.delete(msg.id)
+    resolve(msg)
+    return
+  }
+
   switch (msg.method) {
     case "initialize":
+      if (process.env.MOCK_ACP_CATALOG_FAIL === "1") {
+        sendAcp({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32603, message: "Catalog probe failed" },
+        })
+        return
+      }
       sendAcp({
         jsonrpc: "2.0",
         id: msg.id,
@@ -343,6 +501,14 @@ async function handleAcpMessage(msg) {
       })
       return
     case "session/new": {
+      if (process.env.MOCK_ACP_NO_SESSION_ID === "1") {
+        sendAcp({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { configOptions: [] },
+        })
+        return
+      }
       if (process.env.MOCK_ACP_SIGNED_OUT === "1") {
         sendAcp({
           jsonrpc: "2.0",
@@ -365,14 +531,7 @@ async function handleAcpMessage(msg) {
         id: msg.id,
         result: {
           sessionId,
-          configOptions: [
-            {
-              id: "model",
-              currentValue: currentModel,
-              options: MODELS,
-            },
-            effortOptionsFor(currentModel, currentEffort),
-          ],
+          configOptions: buildConfigOptions(currentModel, currentEffort),
         },
       })
       return
@@ -390,14 +549,7 @@ async function handleAcpMessage(msg) {
         jsonrpc: "2.0",
         id: msg.id,
         result: {
-          configOptions: [
-            {
-              id: "model",
-              currentValue: currentModel,
-              options: MODELS,
-            },
-            effortOptionsFor(currentModel, currentEffort),
-          ],
+          configOptions: buildConfigOptions(currentModel, currentEffort),
         },
       })
       return
@@ -416,7 +568,7 @@ async function handleAcpMessage(msg) {
       return
     case "session/delete":
       recordLog({ event: "session_delete", sessionId: msg.params?.sessionId })
-      stopMcpServer()
+      await stopMcpServer()
       sendAcp({ jsonrpc: "2.0", id: msg.id, result: {} })
       return
     default:
@@ -448,7 +600,7 @@ process.stdin.on("data", chunk => {
   }
 })
 
-process.stdin.on("close", () => {
-  stopMcpServer()
+process.stdin.on("close", async () => {
+  await stopMcpServer()
   process.exit(0)
 })

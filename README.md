@@ -48,17 +48,36 @@ You can now select `opencode-acp/<model-id>` (for example `opencode-acp/gemini-4
 
 ## Development & Testing
 
-Run the unit and mock-ACP integration test suite (Node.js 20+, zero dependencies):
+The test suite uses Node.js's built-in test runner and V8 coverage (`node:test`, Node.js 20+, zero external dependencies), organized into unit suites, subprocess/socket integration suites, and an optional live E2E harness:
 
 ```bash
+# Run all unit + ACP/MCP integration tests
 npm test
-```
 
-Run the live end-to-end verification against a locally authenticated `opencode` CLI:
+# Run unit tests only (Anthropic protocol/schema, CLI & proxy discovery, OpenCode 2.x adapter)
+npm run test:unit
 
-```bash
+# Run integration tests only (stdio MCP bridge, ACP session lifecycle & TCP control, full bridge + fault-injection mock ACP)
+npm run test:integration
+
+# Run the full offline test suite with V8 line/branch/function coverage reporting
+npm run test:coverage
+
+# Run live end-to-end verification against a locally authenticated `opencode` CLI
 npm run test:live
 ```
+
+### Test Layout
+
+| File | Scope |
+| --- | --- |
+| `test/anthropic.test.mjs` | JSON Schema sanitization (multi-hop & cyclic `$ref`, RFC-6901 pointers, depth caps), multimodal content translation, thinking/effort resolution, SSE controller & JSON aggregation |
+| `test/opencode-cli.test.mjs` | ANSI & auth output parsing, WinINET system proxy & `ProxyOverride` injection, `.cmd` shim resolution, workspace sandboxing, ACP catalog probing & TTL cache, process-tree reaping |
+| `test/opencode2.test.mjs` | OpenCode 2.x `defineProviderPlugin` adapter (`setup`, OAuth/API-key auth flows, token renewal persistence, credential events, fallback model caching, `wrapFetch` header rewriting) |
+| `test/mcp-server.test.mjs` | `mcp-server.mjs` JSON-RPC 2.0 stdio protocol framing (>16 MiB frame recovery, duplicate in-flight IDs, `notifications/cancelled`, `watch` push notifications, TCP control fault handling) |
+| `test/acp-session.test.mjs` | `OpencodeAcpSession` lifecycle, `classifyAcpError`, localhost TCP control token security, `updateTools` synchronization, model/effort switching, `expectedMessages` hygiene, `reapAllSessionsSync` |
+| `test/bridge-mock.test.mjs` | Full `OpencodeAcpBridgePlugin` HTTP `/v1/messages` & `/v1/messages/count_tokens` integration against `test/fixtures/mock-opencode-acp.mjs` (session reuse, parallel/staggered/omitted `tool_result`, permission sandboxing, HTTP error codes, child crash recovery, 16-slot LRU pool eviction) |
+| `test/live-e2e.mjs` | Live end-to-end verification against real `opencode acp` (`google-ai-plan/*`) |
 
 ## Architecture
 
