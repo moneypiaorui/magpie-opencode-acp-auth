@@ -72,7 +72,9 @@ All sign-in and import steps honor Magpie's cancellation `AbortSignal` end-to-en
 | `OPENCODE_ACP_EFFORT` | Override requested model effort with `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `none`, or `off`. |
 | `OPENCODE_ACP_HISTORY_TTL_MS` | Orphaned bridge session retention in milliseconds. Defaults to 24 hours. Set to `0` to disable pruning. |
 | `OPENCODE_ACP_STATE_DIR` | Store `made-sessions.json` here. With only `OPENCODE_ACP_ACCOUNTS_DIR` set, the ledger is `.made-sessions.json` in that directory. Otherwise the ledger is under `$XDG_STATE_HOME/magpie-opencode-acp` or `~/.local/state/magpie-opencode-acp`. |
+| `OPENCODE_ACP_AUTH_CACHE_MS` | Freshness window (ms) for legacy default-CLI account drift checks when no `kept*` backup exists (default `300000`, 5 minutes; refreshes asynchronously in the background when stale). |
 
+- Spawned `opencode` subprocesses default to lightweight startup flags (`OPENCODE_DISABLE_FILEWATCHER=1`, `OPENCODE_DISABLE_MODELS_FETCH=1`, `OPENCODE_DISABLE_AUTOUPDATE=1`, `OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1`; any explicit environment override wins). Pure-text sessions skip mounting `mcp-server.mjs` and automatically rebuild with MCP if a later turn introduces tools.
 - Tool declarations expand local references and normalize unions, array items, enum values, and RE2 patterns before sending them to OpenCode. The bridge filters tools using Anthropic `tool_choice` and adds tool choice and structured output instructions to ACP prompts.
 - Image MIME types are verified against file signatures. Text documents carry inline content, and HTTP(S) URLs carry an unread attachment note. Unsupported user attachments return a `400`. Unreadable attachments in tool results produce a text note.
 - Warm sessions recognize leading system layout changes, masked values, rewritten tool IDs, and image omission placeholders. Suggestion requests return an empty response and subagent summary requests use a separate session scope.

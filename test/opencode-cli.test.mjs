@@ -5,6 +5,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import {
+  applyLightweightOpencodeEnv,
   applySystemProxyEnv,
   catalogCachePath,
   cleanModelName,
@@ -16,6 +17,7 @@ import {
   formatRpcError,
   killProcessTree,
   killProcessTreeSync,
+  LIGHTWEIGHT_OPENCODE_ENV,
   parseAuthList,
   parseWinSystemProxy,
   probeAcpCatalog,
@@ -208,7 +210,7 @@ describe("lib/opencode-cli.mjs & opencode.mjs", () => {
         "*": "deny",
         "bridge*": "allow",
       })
-      assert.equal(cfg.skills, false)
+      assert.equal("skills" in cfg, false, "opencode.json must omit invalid skills:false field")
       assert.equal(cfg.agent.build.prompt, "Custom system instructions")
 
       const noInstrDir = createIsolatedWorkspace("")
@@ -224,6 +226,30 @@ describe("lib/opencode-cli.mjs & opencode.mjs", () => {
       removeDirSyncSafe(null)
     }
     assert.equal(fs.existsSync(dir), false)
+  })
+
+  it("injects lightweight OpenCode env flags by default while respecting explicit overrides", () => {
+    const defaults = applyLightweightOpencodeEnv({ PATH: "/usr/bin" }, "linux")
+    for (const [k, v] of Object.entries(LIGHTWEIGHT_OPENCODE_ENV)) {
+      assert.equal(defaults[k], v)
+    }
+    assert.equal(defaults.PATH, "/usr/bin")
+
+    const overriddenLinux = applyLightweightOpencodeEnv({
+      OPENCODE_DISABLE_FILEWATCHER: "0",
+      OPENCODE_DISABLE_MODELS_FETCH: "false",
+    }, "linux")
+    assert.equal(overriddenLinux.OPENCODE_DISABLE_FILEWATCHER, "0")
+    assert.equal(overriddenLinux.OPENCODE_DISABLE_MODELS_FETCH, "false")
+    assert.equal(overriddenLinux.OPENCODE_DISABLE_AUTOUPDATE, "1")
+    assert.equal(overriddenLinux.OPENCODE_DISABLE_CLAUDE_CODE_SKILLS, "1")
+
+    const overriddenWin = applyLightweightOpencodeEnv({
+      opencode_disable_filewatcher: "0",
+    }, "win32")
+    assert.equal(overriddenWin.opencode_disable_filewatcher, "0")
+    assert.equal(overriddenWin.OPENCODE_DISABLE_FILEWATCHER, undefined)
+    assert.equal(overriddenWin.OPENCODE_DISABLE_AUTOUPDATE, "1")
   })
 
   it("probes auth status, discovers Google AI plan models via probeAcpCatalog, and handles disk catalog cache TTL/corruption", async () => {

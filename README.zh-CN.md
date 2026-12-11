@@ -84,7 +84,9 @@ magpie plugin on "$env:USERPROFILE\.config\magpie\local-plugins\opencode-acp-aut
 | `OPENCODE_ACP_EFFORT` | 覆盖请求的思考档位，可设为 `minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`none` 或 `off`。 |
 | `OPENCODE_ACP_HISTORY_TTL_MS` | 桥接遗留会话的保留时长，单位为毫秒，默认 24 小时。设为 `0` 可禁用清理。 |
 | `OPENCODE_ACP_STATE_DIR` | `made-sessions.json` 的存放目录。仅设置 `OPENCODE_ACP_ACCOUNTS_DIR` 时使用该目录下的 `.made-sessions.json`。两者均未设置时使用 `$XDG_STATE_HOME/magpie-opencode-acp` 或 `~/.local/state/magpie-opencode-acp`。 |
+| `OPENCODE_ACP_AUTH_CACHE_MS` | 无 `kept*` 隔离备份的旧默认 CLI 账号校验缓存窗口（毫秒，默认 `300000` 即 5 分钟；过期后走 stale-while-revalidate 后台异步刷新，不阻塞请求热路径）。 |
 
+- 拉起的 `opencode` 子进程默认注入轻量启动开关（`OPENCODE_DISABLE_FILEWATCHER=1`、`OPENCODE_DISABLE_MODELS_FETCH=1`、`OPENCODE_DISABLE_AUTOUPDATE=1`、`OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1`，支持外部环境变量显式覆盖）。纯文本无工具会话按需跳过挂载 `mcp-server.mjs`，若同会话后续轮次新增工具则自动重建带 MCP 的会话并回收旧无-MCP 会话。
 - 工具声明会展开本地引用，并清洗联合类型、数组项、枚举值和 RE2 正则。桥接按 Anthropic `tool_choice` 筛选工具，并向 ACP 提示追加工具选择与结构化输出要求。
 - 图片的 MIME 类型通过文件签名校验。文本文档保留正文，HTTP(S) URL 保留待读取提示。用户发送不支持的附件时返回 `400`，工具结果中的不可读附件会转换为提示文本。
 - 热会话支持开头系统消息的位置变化、值脱敏、工具 ID 改写和图片省略占位符。建议请求返回空响应，子代理摘要使用独立的会话范围。

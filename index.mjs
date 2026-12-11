@@ -67,7 +67,13 @@ function positiveProcessLimit(value, fallback) {
 }
 const maxPoolSize = () => positiveProcessLimit(process.env.OPENCODE_ACP_MAX_PROCS, 16)
 const maxTotalPoolSize = () => Math.max(maxPoolSize(), positiveProcessLimit(process.env.OPENCODE_ACP_MAX_TOTAL_PROCS, 64))
-const DEFAULT_AUTH_CACHE_MS = 30 * 1000
+const DEFAULT_AUTH_CACHE_MS = 5 * 60 * 1000
+function defaultAuthCacheMs() {
+  const raw = process.env.OPENCODE_ACP_AUTH_CACHE_MS
+  if (raw === undefined || raw === "") return DEFAULT_AUTH_CACHE_MS
+  const parsed = Number(raw)
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_AUTH_CACHE_MS
+}
 
 const sessionPool = new Map()
 const startingSlots = new Map()
@@ -75,7 +81,7 @@ const pendingStops = new Set()
 const convLocks = new Map()
 const catalogStates = new Map()
 const defaultAccountSeen = new Set()
-let defaultAuthCache = { cliPath: "", checkedAt: 0, promise: null, value: null }
+let defaultAuthCache = { cliPath: "", checkedAt: 0, promise: null, controller: null, value: null }
 let poolGeneration = 0
 
 function getCatalogState(accountKey = accountKeyOf()) {
@@ -155,29 +161,38 @@ async function resolveProfileAccountInfo(cliPath, { standalone = Boolean(current
 }
 
 function invalidateDefaultAuthCache() {
-  defaultAuthCache = { cliPath: "", checkedAt: 0, promise: null, value: null }
+  defaultAuthCache.controller?.abort()
+  defaultAuthCache = { cliPath: "", checkedAt: 0, promise: null, controller: null, value: null }
 }
 
-async function probeDefaultAuthCached(cliPath, { fresh = false } = {}) {
-  const now = Date.now()
-  if (
-    !fresh
-    && defaultAuthCache.cliPath === cliPath
-    && defaultAuthCache.value
-    && now - defaultAuthCache.checkedAt < DEFAULT_AUTH_CACHE_MS
-  ) {
-    return defaultAuthCache.value
+function seedDefaultAuthCache(cliPath, info) {
+  if (!cliPath || !info) return
+  defaultAuthCache.controller?.abort()
+  defaultAuthCache = {
+    cliPath,
+    checkedAt: Date.now(),
+    promise: null,
+    controller: null,
+    value: {
+      signedIn: Boolean(info.signedIn),
+      email: info.email || "",
+      sub: info.sub || "",
+      credentialId: info.credentialId || "",
+      error: info.error || "",
+    },
   }
-  if (!fresh && defaultAuthCache.cliPath === cliPath && defaultAuthCache.promise) {
-    return defaultAuthCache.promise
-  }
+}
+
+function startDefaultAuthProbe(cliPath) {
+  const controller = new AbortController()
+  const { signal } = controller
   const req = inAccount(null, async () => {
-    const authInfo = await probeAuth(cliPath, { standalone: false })
+    const authInfo = await probeAuth(cliPath, { standalone: false, signal })
     let email = authInfo.email || ""
     let sub = ""
     let credentialId = authInfo.credentialId || ""
-    if (authInfo.signedIn && (authInfo.accounts?.length || 0) > 1) {
-      const exp = await exportGoogleCredentials(cliPath, { standalone: false })
+    if (authInfo.signedIn && !signal.aborted && (authInfo.accounts?.length || 0) > 1) {
+      const exp = await exportGoogleCredentials(cliPath, { standalone: false, signal })
       if (exp.ok && exp.credentials.length > 0) {
         const active = exp.credentials.find(c => c.active) || exp.credentials[0]
         if (active) {
@@ -195,26 +210,54 @@ async function probeDefaultAuthCached(cliPath, { fresh = false } = {}) {
       error: authInfo.error || "",
     }
   })
+  defaultAuthCache.controller?.abort()
   defaultAuthCache = {
     cliPath,
-    checkedAt: now,
+    checkedAt: defaultAuthCache.cliPath === cliPath ? defaultAuthCache.checkedAt : 0,
     promise: req,
+    controller,
     value: defaultAuthCache.cliPath === cliPath ? defaultAuthCache.value : null,
   }
-  const result = await req
-  if (defaultAuthCache.promise === req) {
-    defaultAuthCache = { cliPath, checkedAt: Date.now(), promise: null, value: result }
-  }
-  return result
+  return req.then(result => {
+    if (defaultAuthCache.promise === req) {
+      defaultAuthCache = {
+        cliPath,
+        checkedAt: signal.aborted ? defaultAuthCache.checkedAt : Date.now(),
+        promise: null,
+        controller: null,
+        value: signal.aborted ? defaultAuthCache.value : result,
+      }
+    }
+    return result
+  })
 }
 
-async function verifyDefaultAccountMatch(cliPath, account) {
+async function probeDefaultAuthCached(cliPath, { fresh = false, allowStale = false } = {}) {
+  const now = Date.now()
+  if (!fresh && defaultAuthCache.cliPath === cliPath && defaultAuthCache.value) {
+    if (now - defaultAuthCache.checkedAt < defaultAuthCacheMs()) {
+      return defaultAuthCache.value
+    }
+    if (allowStale && defaultAuthCache.value.signedIn) {
+      if (!defaultAuthCache.promise) {
+        void startDefaultAuthProbe(cliPath).catch(() => {})
+      }
+      return defaultAuthCache.value
+    }
+  }
+  if (!fresh && defaultAuthCache.cliPath === cliPath && defaultAuthCache.promise) {
+    return defaultAuthCache.promise
+  }
+  return startDefaultAuthProbe(cliPath)
+}
+
+async function verifyDefaultAccountMatch(cliPath, account, { allowStale = false } = {}) {
   if (account.profileId) return { ok: true }
   const unnamed = !account.email && !account.sub && !account.credentialId
   const clash = hasOtherDefaultAccount(account.email, account.sub, account.credentialId)
   const ownerUnknown = { ok: false, error: "The local OpenCode sign-in cannot be attributed to this account. Use an isolated browser sign-in." }
   if (unnamed) return clash ? ownerUnknown : { ok: true }
-  const live = await probeDefaultAuthCached(cliPath)
+  const live = await probeDefaultAuthCached(cliPath, { allowStale })
   if (live.error) return { ok: true }
   if (!live.signedIn) {
     return {
@@ -292,7 +335,7 @@ async function keepDefaultAccountBackup(cliPath, info, { signal } = {}) {
   }
 }
 
-async function resolveEffectiveAccount(cliPath, account) {
+async function resolveEffectiveAccount(cliPath, account, { allowStale = true } = {}) {
   if (account.missingProfile || (account.profileId && (!account.dir || !isExistingProfileDir(account.dir)))) {
     return {
       ok: false,
@@ -300,10 +343,10 @@ async function resolveEffectiveAccount(cliPath, account) {
     }
   }
   if (account.profileId) return { ok: true, account }
-  const match = await verifyDefaultAccountMatch(cliPath, account)
-  if (match.ok) return { ok: true, account }
   const kept = findKeptBackupAccount(account)
   if (kept) return { ok: true, account: kept }
+  const match = await verifyDefaultAccountMatch(cliPath, account, { allowStale })
+  if (match.ok) return { ok: true, account }
   return { ok: false, error: match.error }
 }
 
@@ -601,7 +644,13 @@ function anotherAccountLists(currentKey, requestedModel) {
   for (const [key, state] of catalogStates) {
     if (freshCatalog(state.cachedCatalog)) catalogs.set(key, state.cachedCatalog)
   }
-  return [...catalogs].some(([key, catalog]) => key !== currentKey && catalogLists(catalog, requestedModel))
+  const currentIsKept = currentKey.startsWith("profile:") && isKeptProfileId(currentKey.slice("profile:".length))
+  return [...catalogs].some(([key, catalog]) => {
+    if (key === currentKey) return false
+    if (currentIsKept && key === "default") return false
+    if (currentKey === "default" && key.startsWith("profile:") && isKeptProfileId(key.slice("profile:".length))) return false
+    return catalogLists(catalog, requestedModel)
+  })
 }
 
 export function resolveModelSpec(catalog, rawModel) {
@@ -674,7 +723,11 @@ export async function resetBridgeStateForTests() {
   convLocks.clear()
   catalogStates.clear()
   defaultAccountSeen.clear()
+  const pendingAuthProbe = defaultAuthCache.promise
   invalidateDefaultAuthCache()
+  if (pendingAuthProbe) {
+    await pendingAuthProbe.catch(() => {})
+  }
 }
 
 const IMPORT_FROM_EN = "Choose or paste JSON exported by `opencode auth export google-ai-plan` (or `opencode auth export`). Each Google AI plan account is imported into its own isolated OpenCode profile."
@@ -897,16 +950,18 @@ async function startBrowserOAuthFlow(cliPath, { isolate = true, selectAccount = 
           }
           return buildAuthSuccess(info, profile.id)
         }
-        await keepDefaultAccountBackup(cliPath, info, { signal: cbSignal })
+        seedDefaultAuthCache(cliPath, info)
+        const kept = await keepDefaultAccountBackup(cliPath, info, { signal: cbSignal })
         if (cbSignal?.aborted) {
           return { type: "failed", error: "Sign-in cancelled." }
         }
         defaultAccountSeen.add(identityKeyOf(info.email, info.sub, info.credentialId))
         if (models.length > 0) {
-          const state = getCatalogState("default")
+          const catalogKey = kept ? `profile:${kept.id}` : "default"
+          const state = getCatalogState(catalogKey)
           state.cachedCatalog = { models, isFallback: false, fetchedAt: Date.now() }
           state.lastCatalogError = ""
-          writeCachedCatalog(models, info.email, null)
+          writeCachedCatalog(models, info.email, kept ? kept.dir : null)
         }
         return buildAuthSuccess(info, "")
       })
@@ -950,6 +1005,9 @@ export async function OpencodeAcpBridgePlugin() {
               const info = await resolveProfileAccountInfo(cliPath, { standalone: false, signal })
               if (signal?.aborted) {
                 return failAutoLogin("Sign-in cancelled.")
+              }
+              if (!info.error) {
+                seedDefaultAuthCache(cliPath, info)
               }
               let models = []
               if (info.signedIn || !info.error) {
@@ -1033,16 +1091,17 @@ export async function OpencodeAcpBridgePlugin() {
                 }
               }
 
-              await keepDefaultAccountBackup(cliPath, info, { signal })
+              const kept = await keepDefaultAccountBackup(cliPath, info, { signal })
               if (signal?.aborted) {
                 return failAutoLogin("Sign-in cancelled.")
               }
               defaultAccountSeen.add(identityKeyOf(info.email, info.sub, info.credentialId))
               if (models.length > 0) {
-                const state = getCatalogState("default")
+                const catalogKey = kept ? `profile:${kept.id}` : "default"
+                const state = getCatalogState(catalogKey)
                 state.cachedCatalog = { models, isFallback: false, fetchedAt: Date.now() }
                 state.lastCatalogError = ""
-                writeCachedCatalog(models, info.email, null)
+                writeCachedCatalog(models, info.email, kept ? kept.dir : null)
               }
 
               return {
@@ -1077,6 +1136,16 @@ export async function OpencodeAcpBridgePlugin() {
       ],
       loader: async getAuth => {
         const savedAccount = await accountOfAuth(getAuth)
+        if (
+          !savedAccount.profileId
+          && (savedAccount.email || savedAccount.sub || savedAccount.credentialId)
+          && !findKeptBackupAccount(savedAccount)
+        ) {
+          const cliPath = findOpencodeCli()
+          if (cliPath && (!defaultAuthCache.value || defaultAuthCache.cliPath !== cliPath)) {
+            void probeDefaultAuthCached(cliPath).catch(() => {})
+          }
+        }
         return {
           baseURL: "opencode-acp://local",
           apiKey: savedAccount.profileId ? `opencode-acp:${savedAccount.profileId}` : "opencode-acp",
@@ -1107,7 +1176,7 @@ export async function OpencodeAcpBridgePlugin() {
             if (!cliPath) {
               return jsonError(503, "opencode CLI not found on this machine", "cli_not_found")
             }
-            const resolved = await resolveEffectiveAccount(cliPath, savedAccount)
+            const resolved = await resolveEffectiveAccount(cliPath, savedAccount, { allowStale: true })
             if (!resolved.ok) {
               return jsonError(401, resolved.error, "auth_expired", {
                 headers: { "X-Magpie-Sign-In": "expired" },
@@ -1216,6 +1285,7 @@ export async function OpencodeAcpBridgePlugin() {
                     !proc.turn
                     && proc.workDir === workDir
                     && proc.instructions === instructions
+                    && (tools.length === 0 || proc.mcpEnabled)
                     && proc.matchesIdlePrefix(history)
                   )
                   const chosen = idleCandidates.find(([, proc]) => proc.activeModelKey === requestModelKey)
@@ -1251,8 +1321,12 @@ export async function OpencodeAcpBridgePlugin() {
 
                 const toStop = []
                 for (const [key, proc] of liveSessions) {
-                  if (proc.turn?.cancelRequested || (toolResults.length && !isActiveStream(proc) &&
-                      proc.turn?.waitingCalls.size && movedOnVerdict(proc.turn.waitingCalls.keys(), body.messages))) {
+                  if (
+                    proc.turn?.cancelRequested
+                    || (tools.length > 0 && !proc.turn && !proc.mcpEnabled && proc.matchesIdlePrefix(history))
+                    || (toolResults.length && !isActiveStream(proc) &&
+                      proc.turn?.waitingCalls.size && movedOnVerdict(proc.turn.waitingCalls.keys(), body.messages))
+                  ) {
                     if (sessionPool.get(key) === proc) sessionPool.delete(key)
                     toStop.push(proc)
                   }
@@ -1464,7 +1538,7 @@ export async function OpencodeAcpBridgePlugin() {
         const cliPath = findOpencodeCli()
         let account = savedAccount
         if (cliPath && !savedAccount.profileId && ctx?.auth) {
-          const resolved = await resolveEffectiveAccount(cliPath, savedAccount)
+          const resolved = await resolveEffectiveAccount(cliPath, savedAccount, { allowStale: ctx?.refresh !== true })
           if (!resolved.ok) throw new Error(resolved.error)
           account = resolved.account
         }

@@ -171,6 +171,8 @@ describe("lib/acp-session.mjs unit & session lifecycle", () => {
       tools: [{ name: "InitialTool", description: "Init", inputSchema: { type: "object", properties: {} } }],
     })
     await session.start()
+    assert.equal(session.mcpEnabled, true)
+    assert.ok(session.controlPort > 0)
 
     // 1. Malformed JSON -> destroyed with no data
     const malformedOut = await rawControlSend(session.controlPort, "{not-json\n")
@@ -243,6 +245,14 @@ describe("lib/acp-session.mjs unit & session lifecycle", () => {
       instructions: "",
     })
     await session.start()
+    assert.equal(session.mcpEnabled, false)
+    assert.equal(session.controlPort, 0)
+    assert.equal(session.controlServer, null)
+    assert.equal(await session.updateTools([]), false)
+    await assert.rejects(
+      () => session.updateTools([{ name: "LateTool", inputSchema: { type: "object", properties: {} } }]),
+      /without MCP tools support/i,
+    )
 
     // Flash-lite supports minimal -> thinkingEnabled: false picks "minimal"
     await session.configureModelAndEffort("gemini-3.5-flash-lite", { thinkingEnabled: false, effort: null })

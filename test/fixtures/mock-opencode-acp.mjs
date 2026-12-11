@@ -100,6 +100,7 @@ function activeCredential() {
 }
 
 if (args[0] === "auth" && args[1] === "list") {
+  recordLog({ event: "auth_list", standalone: args.includes("--standalone") })
   if (process.env.MOCK_ACP_AUTH_STDERR_FAIL === "1") {
     process.stderr.write("Fatal: keyring locked\n")
     process.exit(2)
@@ -858,6 +859,13 @@ async function handleAcpMessage(msg) {
         cwd: msg.params?.cwd,
         accountEmail: activeCredential()?.value?.metadata?.email || "",
         xdgDataHome: process.env.XDG_DATA_HOME || "",
+        mcpCount: Array.isArray(msg.params?.mcpServers) ? msg.params.mcpServers.length : 0,
+        lightEnv: {
+          OPENCODE_DISABLE_FILEWATCHER: process.env.OPENCODE_DISABLE_FILEWATCHER ?? null,
+          OPENCODE_DISABLE_MODELS_FETCH: process.env.OPENCODE_DISABLE_MODELS_FETCH ?? null,
+          OPENCODE_DISABLE_AUTOUPDATE: process.env.OPENCODE_DISABLE_AUTOUPDATE ?? null,
+          OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: process.env.OPENCODE_DISABLE_CLAUDE_CODE_SKILLS ?? null,
+        },
       })
       if (Array.isArray(msg.params?.mcpServers) && msg.params.mcpServers[0]) {
         await startMcpServer(msg.params.mcpServers[0])

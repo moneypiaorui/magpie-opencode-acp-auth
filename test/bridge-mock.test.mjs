@@ -1465,7 +1465,7 @@ describe("OpencodeAcpBridgePlugin mock ACP integration", () => {
       const text1 = (await res1.json()).content.find(b => b.type === "text")?.text || ""
       const text2 = (await res2.json()).content.find(b => b.type === "text")?.text || ""
       assert.match(text1, /email=alice@example\.com/)
-      assert.match(text1, /profile=default/)
+      assert.match(text1, /profile=kept[0-9a-f]{16}/)
       assert.match(text2, /email=bob@example\.com/)
       assert.match(text2, new RegExp(`profile=${a2Auth.metadata.profileId}`))
       assert.equal(activeSessions.size, 2, "each account must hold its own isolated ACP session")
@@ -1909,6 +1909,180 @@ describe("OpencodeAcpBridgePlugin mock ACP integration", () => {
       assert.equal(invalid.headers.get("X-Magpie-No-Retry"), "true")
     } finally {
       env.forEach((name, index) => previous[index] === undefined ? delete process.env[name] : (process.env[name] = previous[index]))
+    }
+  })
+
+  it("injects lightweight env, skips MCP for pure-text turns, rebuilds when tools arrive, and avoids hot-path auth list blocking", async () => {
+    const prevWatcher = process.env.OPENCODE_DISABLE_FILEWATCHER
+    const prevAuthCache = process.env.OPENCODE_ACP_AUTH_CACHE_MS
+    const accountsRoot = path.join(tmpDir, "perf-accounts")
+    const defaultAuthFile = path.join(tmpDir, "perf-default-auth.json")
+    process.env.OPENCODE_ACP_ACCOUNTS_DIR = accountsRoot
+    process.env.MOCK_ACP_AUTH_FILE = defaultAuthFile
+    process.env.OPENCODE_DISABLE_FILEWATCHER = "0"
+
+    const credAlice = {
+      id: "cred_perf_alice",
+      integrationID: "google-ai-plan",
+      label: "perf-alice@example.com",
+      active: true,
+      value: { type: "oauth", metadata: { email: "perf-alice@example.com", sub: "sub-perf-alice" } },
+    }
+    const credBob = {
+      id: "cred_perf_bob",
+      integrationID: "google-ai-plan",
+      label: "perf-bob@example.com",
+      active: true,
+      value: { type: "oauth", metadata: { email: "perf-bob@example.com", sub: "sub-perf-bob" } },
+    }
+
+    try {
+      fs.writeFileSync(defaultAuthFile, JSON.stringify([credAlice]))
+      const plugin = await OpencodeAcpBridgePlugin()
+      const aliceAuth = await (await plugin.auth.methods[0].authorize()).callback()
+      assert.equal(aliceAuth.type, "success")
+      assert.equal(aliceAuth.key, "opencode-acp")
+
+      if (fs.existsSync(logFile)) fs.unlinkSync(logFile)
+      const client = await plugin.auth.loader(async () => aliceAuth)
+      const headers = { "Content-Type": "application/json", "x-magpie-session": "sess-lazy-mcp" }
+
+      // 1. Pure-text turn 1 -> skips MCP (mcpCount === 0), injects lightweight env while respecting external override, zero auth_list on kept hot path
+      const t1 = await client.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ model: "gemini-4-neon", stream: false, messages: [{ role: "user", content: "Pure text turn 1" }] }),
+      })
+      assert.equal(t1.status, 200)
+      const m1 = await t1.json()
+      let logs = readJsonLines(logFile)
+      let news = logs.filter(e => e.event === "session_new")
+      assert.equal(news.length, 1)
+      assert.equal(news[0].mcpCount, 0, "pure-text turn must not mount mcp-server.mjs")
+      assert.equal(news[0].lightEnv.OPENCODE_DISABLE_FILEWATCHER, "0", "explicit env override must win")
+      assert.equal(news[0].lightEnv.OPENCODE_DISABLE_MODELS_FETCH, "1")
+      assert.equal(news[0].lightEnv.OPENCODE_DISABLE_AUTOUPDATE, "1")
+      assert.equal(news[0].lightEnv.OPENCODE_DISABLE_CLAUDE_CODE_SKILLS, "1")
+      assert.equal(logs.filter(e => e.event === "auth_list").length, 0, "kept backup default account must not run auth list on hot path")
+
+      // 2. Pure-text turn 2 -> reuses warm no-MCP session (still 1 session_new)
+      const t2Messages = [
+        { role: "user", content: "Pure text turn 1" },
+        { role: "assistant", content: m1.content },
+        { role: "user", content: "Pure text turn 2" },
+      ]
+      const t2 = await client.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ model: "gemini-4-neon", stream: false, messages: t2Messages }),
+      })
+      assert.equal(t2.status, 200)
+      const m2 = await t2.json()
+      assert.equal(readJsonLines(logFile).filter(e => e.event === "session_new").length, 1)
+
+      // 3. Turn 3 introduces tools -> rebuilds with MCP (mcpCount === 1), stops old no-MCP session, executes tool calls cleanly
+      const tools = [
+        { name: "Read", description: "Read file", input_schema: { type: "object", properties: { path: { type: "string" } } } },
+        { name: "Grep", description: "Search files", input_schema: { type: "object", properties: { pattern: { type: "string" } } } },
+      ]
+      const t3Messages = [
+        ...t2Messages,
+        { role: "assistant", content: m2.content },
+        { role: "user", content: "[TEST:PARALLEL_TOOLS] Now call tools" },
+      ]
+      const t3 = await client.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ model: "gemini-4-neon", stream: false, tools, messages: t3Messages }),
+      })
+      assert.equal(t3.status, 200)
+      const m3 = await t3.json()
+      assert.equal(m3.stop_reason, "tool_use")
+      const toolCalls = m3.content.filter(b => b.type === "tool_use")
+      assert.equal(toolCalls.length, 2)
+
+      // Complete tool round
+      const t3bMessages = [
+        ...t3Messages,
+        { role: "assistant", content: m3.content },
+        { role: "user", content: toolCalls.map(c => ({ type: "tool_result", tool_use_id: c.id, content: `result:${c.name}` })) },
+      ]
+      const t3b = await client.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ model: "gemini-4-neon", stream: false, tools, messages: t3bMessages }),
+      })
+      assert.equal(t3b.status, 200)
+      const m3b = await t3b.json()
+      assert.equal(m3b.stop_reason, "end_turn")
+      news = readJsonLines(logFile).filter(e => e.event === "session_new")
+      assert.equal(news.length, 2, "adding tools to a no-MCP session must rebuild once with MCP enabled")
+      assert.equal(news[1].mcpCount, 1)
+      assert.equal(activeSessions.size, 1, "superseded no-MCP session must be closed on upgrade")
+
+      // 4. Turn 4 drops tools back to [] -> reuses warm MCP session via updateTools([]) without respawning
+      const t4Messages = [
+        ...t3bMessages,
+        { role: "assistant", content: m3b.content },
+        { role: "user", content: "Back to pure text" },
+      ]
+      const t4 = await client.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ model: "gemini-4-neon", stream: false, messages: t4Messages }),
+      })
+      assert.equal(t4.status, 200)
+      assert.match((await t4.json()).content.find(b => b.type === "text")?.text || "", /tools=\[\]/)
+      assert.equal(readJsonLines(logFile).filter(e => e.event === "session_new").length, 2)
+
+      // 5. Legacy default account without kept backup uses stale-while-revalidate when cache TTL expires
+      await resetBridgeStateForTests()
+      await removeDirSafe(accountsRoot)
+      process.env.OPENCODE_ACP_AUTH_CACHE_MS = "15"
+      if (fs.existsSync(logFile)) fs.unlinkSync(logFile)
+
+      const legacyAuth = { key: "opencode-acp", metadata: { email: "perf-alice@example.com", sub: "sub-perf-alice" } }
+      const legacyClient = await plugin.auth.loader(async () => legacyAuth)
+      const leg1 = await legacyClient.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-magpie-session": "sess-legacy-swr" },
+        body: JSON.stringify({ model: "gemini-4-neon", stream: false, messages: [{ role: "user", content: "first legacy" }] }),
+      })
+      assert.equal(leg1.status, 200)
+
+      // Switch CLI to Bob and wait past the 15ms cache TTL
+      fs.writeFileSync(defaultAuthFile, JSON.stringify([credBob]))
+      await new Promise(r => setTimeout(r, 40))
+
+      // Next hot-path request serves immediately using stale cache while refreshing in background
+      const leg2 = await legacyClient.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-magpie-session": "sess-legacy-swr-2" },
+        body: JSON.stringify({ model: "gemini-4-neon", stream: false, messages: [{ role: "user", content: "stale fast path" }] }),
+      })
+      assert.equal(leg2.status, 200)
+
+      // Wait for background refresh to observe Bob, then subsequent request returns failover-safe 401
+      const deadline = Date.now() + 3000
+      let driftedStatus = 200
+      while (Date.now() < deadline) {
+        const probeRes = await legacyClient.fetch("http://opencode-acp.local/v1/messages", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-magpie-session": "sess-legacy-swr-3" },
+          body: JSON.stringify({ model: "gemini-4-neon", stream: false, messages: [{ role: "user", content: "after refresh" }] }),
+        })
+        driftedStatus = probeRes.status
+        if (driftedStatus === 401) break
+        await new Promise(r => setTimeout(r, 60))
+      }
+      assert.equal(driftedStatus, 401, "background auth cache refresh must detect CLI drift for subsequent requests")
+    } finally {
+      process.env.OPENCODE_ACP_ACCOUNTS_DIR = defaultAccountsDir
+      delete process.env.MOCK_ACP_AUTH_FILE
+      if (prevWatcher === undefined) delete process.env.OPENCODE_DISABLE_FILEWATCHER
+      else process.env.OPENCODE_DISABLE_FILEWATCHER = prevWatcher
+      if (prevAuthCache === undefined) delete process.env.OPENCODE_ACP_AUTH_CACHE_MS
+      else process.env.OPENCODE_ACP_AUTH_CACHE_MS = prevAuthCache
     }
   })
 
