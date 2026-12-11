@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process"
 import fs from "node:fs"
+import http from "node:http"
+import path from "node:path"
 
 const args = process.argv.slice(2)
 const logFile = process.env.MOCK_ACP_LOG || ""
@@ -11,17 +13,307 @@ function recordLog(entry) {
   } catch {}
 }
 
+if (args[0] === "session" && args[1] === "delete" && args[2]) {
+  recordLog({ event: "session_delete_cli", sessionId: args[2] })
+  if (args[2] === "ses_not_found") {
+    process.stderr.write(`Session not found: ${args[2]}\n`)
+    process.exit(1)
+  }
+  if (args[2] === "ses_delete_fail") {
+    process.stderr.write("database busy\n")
+    process.exit(1)
+  }
+  process.exit(0)
+}
+
+function isIsolatedProfileDataDir(dataDir) {
+  if (!dataDir) return false
+  try {
+    const parent = path.dirname(dataDir)
+    return (
+      fs.existsSync(path.join(parent, "state"))
+      && fs.existsSync(path.join(parent, "config"))
+      && fs.existsSync(path.join(parent, "cache"))
+    )
+  } catch {
+    return false
+  }
+}
+
+function authStorePath() {
+  const dataDir = process.env.XDG_DATA_HOME || ""
+  if (isIsolatedProfileDataDir(dataDir)) {
+    return path.join(dataDir, "opencode", "mock-auth.json")
+  }
+  if (process.env.MOCK_ACP_AUTH_FILE) {
+    return process.env.MOCK_ACP_AUTH_FILE
+  }
+  return ""
+}
+
+function defaultFallbackCredentials() {
+  if (process.env.MOCK_ACP_SIGNED_OUT === "1") return []
+  const email = process.env.MOCK_ACP_EMAIL || "test-user@example.com"
+  const sub = process.env.MOCK_ACP_SUB || "sub-default-001"
+  return [
+    {
+      id: "cred_mock_default",
+      integrationID: "google-ai-plan",
+      label: email,
+      active: true,
+      value: {
+        type: "oauth",
+        methodID: "google",
+        refresh: "mock-refresh-default",
+        access: "mock-access-default",
+        expires: Date.now() + 3600_000,
+        metadata: { email, sub },
+      },
+    },
+  ]
+}
+
+function loadStoredCredentials() {
+  const storePath = authStorePath()
+  if (storePath) {
+    if (!fs.existsSync(storePath)) return []
+    try {
+      const parsed = JSON.parse(fs.readFileSync(storePath, "utf8"))
+      return Array.isArray(parsed) ? parsed : []
+    } catch {
+      return []
+    }
+  }
+  return defaultFallbackCredentials()
+}
+
+function saveStoredCredentials(creds) {
+  const storePath = authStorePath()
+  if (!storePath) return
+  fs.mkdirSync(path.dirname(storePath), { recursive: true })
+  fs.writeFileSync(storePath, JSON.stringify(creds, null, 2))
+}
+
+function activeCredential() {
+  const creds = loadStoredCredentials().filter(c => (c.integrationID || "google-ai-plan") === "google-ai-plan")
+  return creds.find(c => c.active) || creds[0] || null
+}
+
 if (args[0] === "auth" && args[1] === "list") {
   if (process.env.MOCK_ACP_AUTH_STDERR_FAIL === "1") {
     process.stderr.write("Fatal: keyring locked\n")
     process.exit(2)
   }
-  if (process.env.MOCK_ACP_SIGNED_OUT === "1") {
+  const wantsJson = args.includes("--format") && args[args.indexOf("--format") + 1] === "json"
+  if (wantsJson && process.env.MOCK_ACP_LEGACY_TEXT_AUTH === "1") {
+    process.stderr.write("ERROR\n  Unrecognized flag: --format in command opencode auth list\n")
+    process.exit(1)
+  }
+  const creds = loadStoredCredentials().filter(c => (c.integrationID || "google-ai-plan") === "google-ai-plan")
+  if (wantsJson) {
+    if (creds.length === 0) {
+      process.stdout.write("[]\n")
+      process.exit(0)
+    }
+    const json = [
+      {
+        id: "google-ai-plan",
+        name: "Google AI plan",
+        connections: creds.map(c => ({
+          type: "credential",
+          id: c.id || "cred_mock",
+          label: c.label || c.value?.metadata?.email || "unknown",
+          method: c.value?.type || "oauth",
+        })),
+      },
+    ]
+    process.stdout.write(JSON.stringify(json, null, 2) + "\n")
+    process.exit(0)
+  }
+  if (creds.length === 0) {
     process.stdout.write("┌  Credentials\n│  No credentials stored\n└\n")
     process.exit(0)
   }
-  process.stdout.write("┌  Credentials\n│  ●  Google AI Plan (test-user@example.com) oauth stored\n└\n")
+  const lines = creds.map(c => `│  ●  Google AI Plan (${c.label || c.value?.metadata?.email || "user@example.com"}) oauth stored`)
+  process.stdout.write(`┌  Credentials\n${lines.join("\n")}\n└\n`)
   process.exit(0)
+}
+
+if (args[0] === "auth" && args[1] === "export") {
+  if (process.env.MOCK_ACP_EXPORT_FAIL === "1") {
+    process.stderr.write("ERROR: export unavailable\n")
+    process.exit(1)
+  }
+  const creds = loadStoredCredentials().filter(c => (c.integrationID || "google-ai-plan") === "google-ai-plan")
+  process.stdout.write(JSON.stringify(creds, null, 2) + "\n")
+  process.exit(0)
+}
+
+if (args[0] === "auth" && args[1] === "import") {
+  if (process.env.MOCK_ACP_IMPORT_FAIL === "1") {
+    process.stderr.write("ERROR: import rejected\n")
+    process.exit(1)
+  }
+  let body = ""
+  process.stdin.setEncoding("utf8")
+  process.stdin.on("data", chunk => { body += chunk })
+  process.stdin.on("end", () => {
+    try {
+      const parsed = JSON.parse(body)
+      const list = Array.isArray(parsed) ? parsed : [parsed]
+      if (list.some(item => item?.value?.metadata?.mockImportFail === true)) {
+        process.stderr.write("ERROR: simulated import failure for credential\n")
+        process.exit(1)
+      }
+      saveStoredCredentials(list)
+      process.stderr.write(`Imported ${list.length} credential\n`)
+      process.exit(0)
+    } catch (err) {
+      process.stderr.write(`ERROR: invalid JSON: ${err.message}\n`)
+      process.exit(1)
+    }
+  })
+  await new Promise(() => {})
+}
+
+if (args[0] === "serve") {
+  const expectedPw = process.env.OPENCODE_SERVER_PASSWORD || ""
+  const expectedAuth = expectedPw ? `Basic ${Buffer.from(`opencode:${expectedPw}`).toString("base64")}` : ""
+  const bootPollsRequired = Number(process.env.MOCK_OAUTH_BOOT_POLLS || 0)
+  const pendingPollsRequired = Number(process.env.MOCK_OAUTH_PENDING_POLLS || 1)
+  const oauthMode = process.env.MOCK_OAUTH_MODE === "code" ? "code" : "auto"
+  const oauthOutcome = process.env.MOCK_OAUTH_OUTCOME || "complete"
+  const oauthEmail = process.env.MOCK_OAUTH_EMAIL || "oauth-user@example.com"
+  const oauthSub = process.env.MOCK_OAUTH_SUB || "sub-oauth-002"
+  const oauthModels = process.env.MOCK_OAUTH_MODELS ? JSON.parse(process.env.MOCK_OAUTH_MODELS) : null
+
+  let integrationPolls = 0
+  let statusPolls = 0
+  let activeAttemptId = ""
+
+  const saveOAuthCred = () => {
+    saveStoredCredentials([
+      {
+        id: `cred_oauth_${Date.now()}`,
+        integrationID: "google-ai-plan",
+        label: oauthEmail,
+        active: true,
+        value: {
+          type: "oauth",
+          methodID: "google",
+          refresh: `mock-refresh-${oauthSub}`,
+          access: `mock-access-${oauthSub}`,
+          expires: Date.now() + 3600_000,
+          metadata: {
+            email: oauthEmail,
+            sub: oauthSub,
+            ...(oauthModels ? { mockModels: oauthModels } : {}),
+          },
+        },
+      },
+    ])
+  }
+
+  const server = http.createServer((req, res) => {
+    if (expectedAuth && req.headers.authorization !== expectedAuth) {
+      res.writeHead(401, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({ _tag: "UnauthorizedError", message: "Authentication required" }))
+      return
+    }
+    const url = new URL(req.url, "http://127.0.0.1")
+    if (req.method === "GET" && url.pathname === "/api/integration") {
+      integrationPolls++
+      const ready = integrationPolls > bootPollsRequired && process.env.MOCK_OAUTH_NO_INTEGRATION !== "1"
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({
+        data: ready
+          ? [{ id: "google-ai-plan", name: "Google AI plan", methods: [{ id: "google", type: "oauth" }], connections: [] }]
+          : [],
+      }))
+      return
+    }
+    if (req.method === "POST" && url.pathname === "/api/integration/google-ai-plan/connect/oauth") {
+      if (process.env.MOCK_OAUTH_START_FAIL === "1") {
+        res.writeHead(500, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ message: "Simulated OAuth start failure" }))
+        return
+      }
+      activeAttemptId = `con_mock_${Date.now()}`
+      statusPolls = 0
+      const port = server.address().port
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({
+        data: {
+          attemptID: activeAttemptId,
+          url: `https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=http%3A%2F%2F127.0.0.1%3A${port}%2Foauth2callback&state=mock`,
+          instructions: oauthMode === "code" ? "Paste authorization code." : "Complete Google sign-in in your browser.",
+          mode: oauthMode,
+          time: { created: Date.now(), expires: Date.now() + 600_000 },
+        },
+      }))
+      return
+    }
+    const statusMatch = /^\/api\/integration\/google-ai-plan\/connect\/oauth\/([^/]+)$/.exec(url.pathname)
+    if (statusMatch && req.method === "GET") {
+      statusPolls++
+      const now = Date.now()
+      if (oauthOutcome === "hang" || statusPolls <= pendingPollsRequired) {
+        res.writeHead(200, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ data: { status: "pending", time: { created: now, expires: now + 600_000 } } }))
+        return
+      }
+      if (oauthOutcome === "failed") {
+        res.writeHead(200, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ data: { status: "failed", message: "Google denied consent", time: { created: now, expires: now + 600_000 } } }))
+        return
+      }
+      if (oauthOutcome === "expired") {
+        res.writeHead(200, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ data: { status: "expired", time: { created: now, expires: now } } }))
+        return
+      }
+      if (process.env.MOCK_OAUTH_SKIP_SAVE !== "1") {
+        saveOAuthCred()
+      }
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({ data: { status: "complete", time: { created: now, expires: now + 600_000 } } }))
+      return
+    }
+    if (statusMatch && req.method === "DELETE") {
+      recordLog({ event: "oauth_cancelled", attemptId: statusMatch[1] })
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({ ok: true }))
+      return
+    }
+    const completeMatch = /^\/api\/integration\/google-ai-plan\/connect\/oauth\/([^/]+)\/complete$/.exec(url.pathname)
+    if (completeMatch && req.method === "POST") {
+      let raw = ""
+      req.on("data", chunk => { raw += chunk.toString("utf8") })
+      req.on("end", () => {
+        let parsed = {}
+        try { parsed = JSON.parse(raw) } catch {}
+        if (!parsed.code || parsed.code === "bad-code") {
+          res.writeHead(400, { "Content-Type": "application/json" })
+          res.end(JSON.stringify({ message: "invalid_grant: bad authorization code" }))
+          return
+        }
+        if (process.env.MOCK_OAUTH_SKIP_SAVE !== "1") {
+          saveOAuthCred()
+        }
+        res.writeHead(200, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ ok: true }))
+      })
+      return
+    }
+    res.writeHead(404)
+    res.end("not found")
+  })
+
+  server.listen(0, "127.0.0.1", () => {
+    const addr = server.address()
+    process.stdout.write(`opencode server listening on http://127.0.0.1:${addr.port}\n`)
+  })
+  await new Promise(() => {})
 }
 
 if (args[0] !== "acp") {
@@ -29,13 +321,20 @@ if (args[0] !== "acp") {
   process.exit(1)
 }
 
-const MODELS = [
+const DEFAULT_MODELS = [
   { value: "google-ai-plan/gemini-4-neon", name: "Google AI Plan / Gemini 4 Neon" },
   { value: "google-ai-plan/gemini-4-carbon", name: "Google AI Plan / Gemini 4 Carbon" },
   { value: "google-ai-plan/gemini-3.5-flash-lite", name: "Google AI Plan / Gemini 3.5 Flash Lite" },
   { value: "google-ai-plan/gemini-no-effort", name: "Google AI Plan / Gemini No Effort" },
   { value: "openai/gpt-5", name: "OpenAI / GPT-5" },
 ]
+
+function modelsForCurrentAccount() {
+  const cred = activeCredential()
+  const custom = cred?.value?.metadata?.mockModels
+  if (Array.isArray(custom) && custom.length > 0) return custom
+  return DEFAULT_MODELS
+}
 
 function effortOptionsFor(modelValue, currentValue = "high") {
   if (modelValue.endsWith("gemini-no-effort")) {
@@ -80,7 +379,7 @@ function buildConfigOptions(modelValue, effortValue) {
     {
       id: "model",
       currentValue: modelValue,
-      options: MODELS,
+      options: modelsForCurrentAccount(),
     },
   ]
   const effortOpt = effortOptionsFor(modelValue, effortValue)
@@ -224,8 +523,27 @@ async function handlePrompt(id, params) {
     model: currentModel,
     effort: currentEffort,
     promptText,
+    accountEmail: activeCredential()?.value?.metadata?.email || "",
+    xdgDataHome: process.env.XDG_DATA_HOME || "",
     tools: latestTools.map(t => t.name),
   })
+
+  if (activePromptText.includes("[TEST:WHOAMI]")) {
+    const cred = activeCredential()
+    const email = cred?.value?.metadata?.email || cred?.label || "unknown"
+    const sub = cred?.value?.metadata?.sub || ""
+    const profile = process.env.XDG_DATA_HOME ? path.basename(path.dirname(process.env.XDG_DATA_HOME)) : "default"
+    sendText(sessionId, `WHOAMI email=${email} sub=${sub} profile=${profile} model=${currentModel}`)
+    sendAcp({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        stopReason: "end_turn",
+        usage: { inputTokens: 12, outputTokens: 10 },
+      },
+    })
+    return
+  }
 
   if (activePromptText.includes("[TEST:CRASH_PRE_STREAM]")) {
     await stopMcpServer()
@@ -520,12 +838,35 @@ async function handleAcpMessage(msg) {
         })
         return
       }
+      const isolatedStore = authStorePath()
+      if (isolatedStore && loadStoredCredentials().length === 0) {
+        sendAcp({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            sessionId: "sess_isolated_signed_out",
+            configOptions: [],
+          },
+        })
+        return
+      }
       sessionCount++
       const sessionId = `sess_mock_${process.pid}_${sessionCount}`
-      recordLog({ event: "session_new", sessionId, cwd: msg.params?.cwd })
+      recordLog({
+        event: "session_new",
+        sessionId,
+        cwd: msg.params?.cwd,
+        accountEmail: activeCredential()?.value?.metadata?.email || "",
+        xdgDataHome: process.env.XDG_DATA_HOME || "",
+      })
       if (Array.isArray(msg.params?.mcpServers) && msg.params.mcpServers[0]) {
         await startMcpServer(msg.params.mcpServers[0])
       }
+      const startDelayMs = Number(process.env.MOCK_ACP_START_DELAY_MS || 0)
+      if (startDelayMs > 0) {
+        await new Promise(r => setTimeout(r, startDelayMs))
+      }
+      recordLog({ event: "session_new_ready", sessionId })
       sendAcp({
         jsonrpc: "2.0",
         id: msg.id,
@@ -538,6 +879,18 @@ async function handleAcpMessage(msg) {
     }
     case "session/set_config_option": {
       const { configId, value } = msg.params || {}
+      if (
+        configId === "model"
+        && process.env.MOCK_ACP_FAIL_SET_MODEL
+        && String(value || "").includes(process.env.MOCK_ACP_FAIL_SET_MODEL)
+      ) {
+        sendAcp({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32602, message: `INVALID_ARGUMENT: model ${value} rejected` },
+        })
+        return
+      }
       if (configId === "model") {
         currentModel = value
         currentEffort = "high"
@@ -559,7 +912,7 @@ async function handleAcpMessage(msg) {
       return
     case "session/cancel":
       recordLog({ event: "session_cancel", sessionId: msg.params?.sessionId })
-      if (cancelWaiter) {
+      if (cancelWaiter && process.env.MOCK_ACP_WEDGED_CANCEL !== "1") {
         const w = cancelWaiter
         cancelWaiter = null
         w()

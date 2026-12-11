@@ -1,4 +1,23 @@
+import { resetSessionLedgerForTests } from "./lib/session-ledger.mjs"
+import { AGENT_SUMMARY_SCOPE, agentSummaryAsk, canonicalBody, movedOnVerdict, namedWorkDirectory, outputFormatReminder, promptSuggestionAsk, replayHistoryProblem, requestSessionScope } from "./lib/history.mjs"
 import { createHash } from "node:crypto"
+import {
+  accountKeyOf,
+  cancelPendingOAuthLogin,
+  credentialIdOfAuth,
+  currentAccount,
+  isExistingProfileDir,
+  dropProfile,
+  emailOfAuth,
+  inAccount,
+  newProfile,
+  parseExportedCredentials,
+  profileDirOf,
+  profileIdOfAuth,
+  sameAccount,
+  startOAuthLogin,
+  subOfAuth,
+} from "./lib/accounts.mjs"
 import {
   blockToAcpParts,
   BridgeError,
@@ -10,6 +29,7 @@ import {
   makeAnthropicSseController,
   messageDigest,
   normalizeToolCatalog,
+  toolChoiceDirective,
   requestedEffort,
   sanitizeInputSchema,
   trailingMessages,
@@ -17,12 +37,18 @@ import {
 } from "./lib/anthropic.mjs"
 import { OpencodeAcpSession, reapAllSessionsSync } from "./lib/acp-session.mjs"
 import {
+  exportGoogleCredentials,
   FALLBACK_MODELS,
   findOpencodeCli,
   GOOGLE_PLAN_PREFIX,
+  importCredentials,
+  killProcessTree,
   probeAcpCatalog,
   probeAuth,
   readCachedCatalog,
+  listCachedAccountCatalogs,
+  CATALOG_CACHE_TTL_MS,
+  spawnOpencode,
   writeCachedCatalog,
 } from "./lib/opencode-cli.mjs"
 
@@ -30,14 +56,182 @@ export const PROVIDER_ID = "opencode-acp"
 export const PROVIDER_NAME = "OpenCode ACP (Google AI)"
 const NPM_ANTHROPIC = "@ai-sdk/anthropic"
 const IDLE_TTL_MS = 30 * 60 * 1000
-const MAX_POOL_SIZE = 16
+function positiveProcessLimit(value, fallback) {
+  const parsed = Number(value)
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback
+}
+const maxPoolSize = () => positiveProcessLimit(process.env.OPENCODE_ACP_MAX_PROCS, 16)
+const maxTotalPoolSize = () => Math.max(maxPoolSize(), positiveProcessLimit(process.env.OPENCODE_ACP_MAX_TOTAL_PROCS, 64))
+const DEFAULT_AUTH_CACHE_MS = 30 * 1000
 
 const sessionPool = new Map()
+const startingSlots = new Map()
+const pendingStops = new Set()
 const convLocks = new Map()
+const catalogStates = new Map()
+const defaultAccountSeen = new Set()
+let defaultAuthCache = { cliPath: "", checkedAt: 0, promise: null, value: null }
+let poolGeneration = 0
 
-let cachedCatalog = null
-let warmingPromise = null
-let lastCatalogError = ""
+function getCatalogState(accountKey = accountKeyOf()) {
+  let state = catalogStates.get(accountKey)
+  if (!state) {
+    state = { cachedCatalog: null, warmingPromise: null, lastCatalogError: "" }
+    catalogStates.set(accountKey, state)
+  }
+  return state
+}
+
+function identityKeyOf(email, sub, credentialId) {
+  if (sub) return `sub:${sub}`
+  if (email) return `email:${email.toLowerCase()}`
+  if (credentialId) return `cred:${credentialId}`
+  return "unnamed"
+}
+
+function hasOtherDefaultAccount(email, sub, credentialId) {
+  const mine = identityKeyOf(email, sub, credentialId)
+  for (const seen of defaultAccountSeen) {
+    if (seen !== mine) return true
+  }
+  return false
+}
+
+async function accountOfAuth(getAuth) {
+  let auth = null
+  try {
+    auth = typeof getAuth === "function" ? await getAuth() : (getAuth ?? null)
+  } catch {}
+  const rawProfileId = auth?.metadata?.profileId ?? auth?.profileId
+  const hasProfileField = typeof rawProfileId === "string" && rawProfileId.trim().length > 0
+  const profileId = profileIdOfAuth(auth)
+  const dir = profileId ? profileDirOf(profileId) : null
+  const missingProfile = hasProfileField && (!profileId || !dir || !isExistingProfileDir(dir))
+  const email = emailOfAuth(auth)
+  const sub = subOfAuth(auth)
+  const credentialId = credentialIdOfAuth(auth)
+  if (!hasProfileField && auth) {
+    defaultAccountSeen.add(identityKeyOf(email, sub, credentialId))
+  }
+  return {
+    profileId,
+    dir,
+    missingProfile,
+    email,
+    sub,
+    credentialId,
+    given: Boolean(auth),
+  }
+}
+
+async function resolveProfileAccountInfo(cliPath, { standalone = Boolean(currentAccount()?.dir) } = {}) {
+  const authInfo = await probeAuth(cliPath, { standalone })
+  let activeCred = null
+  let exportedCreds = []
+  if (authInfo.signedIn) {
+    const exp = await exportGoogleCredentials(cliPath, { standalone })
+    if (exp.ok && exp.credentials.length > 0) {
+      exportedCreds = exp.credentials
+      activeCred = exp.credentials.find(c => c.active) || exp.credentials[0] || null
+    }
+  }
+  const email = activeCred?.email || authInfo.email || ""
+  const sub = activeCred?.sub || ""
+  const credentialId = activeCred?.id || authInfo.credentialId || ""
+  return {
+    signedIn: authInfo.signedIn || exportedCreds.length > 0,
+    email,
+    sub,
+    credentialId,
+    activeCred,
+    exportedCreds,
+    error: authInfo.error || "",
+  }
+}
+
+function invalidateDefaultAuthCache() {
+  defaultAuthCache = { cliPath: "", checkedAt: 0, promise: null, value: null }
+}
+
+async function probeDefaultAuthCached(cliPath, { fresh = false } = {}) {
+  const now = Date.now()
+  if (
+    !fresh
+    && defaultAuthCache.cliPath === cliPath
+    && defaultAuthCache.value
+    && now - defaultAuthCache.checkedAt < DEFAULT_AUTH_CACHE_MS
+  ) {
+    return defaultAuthCache.value
+  }
+  if (!fresh && defaultAuthCache.cliPath === cliPath && defaultAuthCache.promise) {
+    return defaultAuthCache.promise
+  }
+  const req = inAccount(null, async () => {
+    const authInfo = await probeAuth(cliPath, { standalone: false })
+    let email = authInfo.email || ""
+    let sub = ""
+    let credentialId = authInfo.credentialId || ""
+    if (authInfo.signedIn && (authInfo.accounts?.length || 0) > 1) {
+      const exp = await exportGoogleCredentials(cliPath, { standalone: false })
+      if (exp.ok && exp.credentials.length > 0) {
+        const active = exp.credentials.find(c => c.active) || exp.credentials[0]
+        if (active) {
+          email = active.email || email
+          sub = active.sub || ""
+          credentialId = active.id || credentialId
+        }
+      }
+    }
+    return {
+      signedIn: authInfo.signedIn,
+      email,
+      sub,
+      credentialId,
+      error: authInfo.error || "",
+    }
+  })
+  defaultAuthCache = {
+    cliPath,
+    checkedAt: now,
+    promise: req,
+    value: defaultAuthCache.cliPath === cliPath ? defaultAuthCache.value : null,
+  }
+  const result = await req
+  if (defaultAuthCache.promise === req) {
+    defaultAuthCache = { cliPath, checkedAt: Date.now(), promise: null, value: result }
+  }
+  return result
+}
+
+async function verifyDefaultAccountMatch(cliPath, account) {
+  if (account.profileId) return { ok: true }
+  const unnamed = !account.email && !account.sub && !account.credentialId
+  const clash = hasOtherDefaultAccount(account.email, account.sub, account.credentialId)
+  const ownerUnknown = { ok: false, error: "The local OpenCode sign-in cannot be attributed to this account. Use an isolated browser sign-in." }
+  if (unnamed) return clash ? ownerUnknown : { ok: true }
+  const live = await probeDefaultAuthCached(cliPath)
+  if (live.error) return { ok: true }
+  if (!live.signedIn) {
+    return {
+      ok: false,
+      error: "Local OpenCode Google AI plan is not signed in. Sign in again in Magpie or run `opencode auth login`.",
+    }
+  }
+  if (clash && !live.email && !live.sub && !live.credentialId) return ownerUnknown
+  if (account.sub && live.sub && account.sub !== live.sub) {
+    return {
+      ok: false,
+      error: `Local OpenCode CLI is currently signed in as ${live.email || live.sub}, not ${account.email || account.sub}. Switch back with \`opencode auth switch\` or add this account via browser sign-in.`,
+    }
+  }
+  if (account.email && live.email && account.email.toLowerCase() !== live.email.toLowerCase()) {
+    return {
+      ok: false,
+      error: `Local OpenCode CLI is currently signed in as ${live.email}, not ${account.email}. Switch back with \`opencode auth switch\` or add this account via browser sign-in.`,
+    }
+  }
+  return { ok: true }
+}
 
 function requestHeader(fetchInput, init, name) {
   const target = name.toLowerCase()
@@ -93,17 +287,25 @@ async function withConvLock(convKey, fn) {
   const prev = convLocks.get(convKey) || Promise.resolve()
   let release
   const next = new Promise(resolve => { release = resolve })
-  convLocks.set(convKey, prev.then(() => next, () => next))
+  const queued = prev.then(() => next, () => next)
+  convLocks.set(convKey, queued)
   await prev
   try {
     return await fn()
   } finally {
     release()
-    if (convLocks.get(convKey) === next) convLocks.delete(convKey)
+    if (convLocks.get(convKey) === queued) convLocks.delete(convKey)
   }
 }
 
-async function pruneIdleSessions() {
+function stopSessionInBackground(proc) {
+  if (!proc) return
+  const stopTask = proc.stop().catch(() => {})
+  pendingStops.add(stopTask)
+  stopTask.finally(() => pendingStops.delete(stopTask))
+}
+
+function pruneIdleSessions() {
   const now = Date.now()
   for (const [key, proc] of [...sessionPool]) {
     if (proc.dead) {
@@ -112,74 +314,201 @@ async function pruneIdleSessions() {
     }
     if (!proc.turn && now - proc.lastUsedAt > IDLE_TTL_MS) {
       sessionPool.delete(key)
-      void proc.stop()
+      stopSessionInBackground(proc)
     }
   }
 }
 
-async function evictOldestIdleIfFull() {
-  while (sessionPool.size >= MAX_POOL_SIZE) {
-    let oldestKey = null
-    let oldestTime = Infinity
-    for (const [key, proc] of sessionPool) {
-      if (!proc.turn && proc.lastUsedAt < oldestTime) {
-        oldestTime = proc.lastUsedAt
-        oldestKey = key
-      }
+function sessionsForBase(baseConvKey) {
+  const out = []
+  const primary = sessionPool.get(baseConvKey)
+  if (primary && !primary.dead && (primary.baseConvKey || baseConvKey) === baseConvKey) {
+    out.push([baseConvKey, primary])
+  }
+  for (const [slotKey, proc] of sessionPool) {
+    if (slotKey === baseConvKey) continue
+    if (!proc.dead && proc.baseConvKey === baseConvKey) {
+      out.push([slotKey, proc])
     }
+  }
+  return out
+}
+
+function startsForBase(baseConvKey) {
+  const out = []
+  for (const [slotKey, entry] of startingSlots) {
+    if (entry.baseConvKey === baseConvKey) {
+      out.push([slotKey, entry])
+    }
+  }
+  return out
+}
+
+function isActiveStream(proc) {
+  return Boolean(
+    proc
+    && !proc.dead
+    && proc.turn
+    && !proc.turn.done
+    && !proc.turn.waitingCalls.size
+    && !proc.turn.cancelRequested
+  )
+}
+
+function isOccupiedTurn(proc) {
+  return Boolean(
+    proc
+    && !proc.dead
+    && proc.turn
+    && !proc.turn.done
+    && !proc.turn.cancelRequested
+  )
+}
+
+function countPoolForAccount(accountKey) {
+  let count = 0
+  for (const proc of sessionPool.values()) {
+    if ((proc.accountKey || "default") === accountKey) count++
+  }
+  for (const entry of startingSlots.values()) {
+    if ((entry.accountKey || "default") === accountKey) count++
+  }
+  return count
+}
+
+function findOldestIdleKey(accountKey = null) {
+  let oldestKey = null
+  let oldestTime = Infinity
+  for (const [key, proc] of sessionPool) {
+    if (accountKey && (proc.accountKey || "default") !== accountKey) continue
+    if (!proc.turn && proc.lastUsedAt < oldestTime) {
+      oldestTime = proc.lastUsedAt
+      oldestKey = key
+    }
+  }
+  return oldestKey
+}
+
+function collectEvictionsForSpawn(toStop, accountKey = "default") {
+  while (countPoolForAccount(accountKey) >= maxPoolSize()) {
+    const oldestKey = findOldestIdleKey(accountKey)
     if (!oldestKey) break
     const victim = sessionPool.get(oldestKey)
     sessionPool.delete(oldestKey)
-    await victim?.stop()
+    if (victim) toStop.push(victim)
+  }
+  while (sessionPool.size + startingSlots.size >= maxTotalPoolSize()) {
+    const oldestKey = findOldestIdleKey(accountKey) || findOldestIdleKey(null)
+    if (!oldestKey) break
+    const victim = sessionPool.get(oldestKey)
+    sessionPool.delete(oldestKey)
+    if (victim) toStop.push(victim)
   }
 }
 
-function startCatalogWarm(cliPath) {
+function trimIdleOverflow(accountKey = null) {
+  for (const [key, proc] of [...sessionPool]) {
+    if (proc.dead) sessionPool.delete(key)
+  }
+  if (accountKey) {
+    while (countPoolForAccount(accountKey) > maxPoolSize()) {
+      const oldestKey = findOldestIdleKey(accountKey)
+      if (!oldestKey) break
+      const victim = sessionPool.get(oldestKey)
+      sessionPool.delete(oldestKey)
+      stopSessionInBackground(victim)
+    }
+  } else {
+    const accounts = new Set()
+    for (const proc of sessionPool.values()) accounts.add(proc.accountKey || "default")
+    for (const entry of startingSlots.values()) accounts.add(entry.accountKey || "default")
+    for (const key of accounts) {
+      while (countPoolForAccount(key) > maxPoolSize()) {
+        const oldestKey = findOldestIdleKey(key)
+        if (!oldestKey) break
+        const victim = sessionPool.get(oldestKey)
+        sessionPool.delete(oldestKey)
+        stopSessionInBackground(victim)
+      }
+    }
+  }
+  while (sessionPool.size + startingSlots.size > maxTotalPoolSize()) {
+    const oldestKey = findOldestIdleKey(null)
+    if (!oldestKey) break
+    const victim = sessionPool.get(oldestKey)
+    sessionPool.delete(oldestKey)
+    stopSessionInBackground(victim)
+  }
+}
+
+function startCatalogWarm(cliPath, account = currentAccount()) {
   if (!cliPath) return null
-  if (warmingPromise) return warmingPromise
-  warmingPromise = (async () => {
+  const key = accountKeyOf(account)
+  const state = getCatalogState(key)
+  if (state.warmingPromise) return state.warmingPromise
+  state.warmingPromise = inAccount(account, async () => {
     try {
       const models = await probeAcpCatalog(cliPath)
       if (models.length > 0) {
-        cachedCatalog = { models, isFallback: false, fetchedAt: Date.now() }
-        lastCatalogError = ""
-        writeCachedCatalog(models)
+        state.cachedCatalog = { models, isFallback: false, fetchedAt: Date.now() }
+        state.lastCatalogError = ""
+        writeCachedCatalog(models, account?.email || "", account?.dir || null)
       }
     } catch (err) {
-      lastCatalogError = err?.message || "Failed to probe opencode acp models"
+      state.lastCatalogError = err?.message || "Failed to probe opencode acp models"
     } finally {
-      warmingPromise = null
+      state.warmingPromise = null
     }
-  })()
-  return warmingPromise
+  })
+  return state.warmingPromise
 }
 
-async function loadModelCatalog(cliPath, { refresh = false } = {}) {
+async function loadModelCatalog(cliPath, { refresh = false, account = currentAccount() } = {}) {
+  const key = accountKeyOf(account)
+  const state = getCatalogState(key)
   if (refresh && cliPath) {
     try {
-      const models = await probeAcpCatalog(cliPath)
+      const models = await inAccount(account, () => probeAcpCatalog(cliPath))
       if (models.length > 0) {
-        cachedCatalog = { models, isFallback: false, fetchedAt: Date.now() }
-        lastCatalogError = ""
-        writeCachedCatalog(models)
-        return cachedCatalog
+        state.cachedCatalog = { models, isFallback: false, fetchedAt: Date.now() }
+        state.lastCatalogError = ""
+        writeCachedCatalog(models, account?.email || "", account?.dir || null)
+        return state.cachedCatalog
       }
     } catch (err) {
-      lastCatalogError = err?.message || "Failed to refresh opencode acp models"
+      state.lastCatalogError = err?.message || "Failed to refresh opencode acp models"
     }
   }
 
-  if (cachedCatalog && !cachedCatalog.isFallback) return cachedCatalog
+  if (freshCatalog(state.cachedCatalog)) return state.cachedCatalog
 
-  const disk = readCachedCatalog()
+  const disk = readCachedCatalog(account?.dir || null)
   if (disk && disk.models?.length > 0) {
-    cachedCatalog = { models: disk.models, isFallback: false, fetchedAt: disk.fetchedAt || Date.now() }
-    return cachedCatalog
+    state.cachedCatalog = { models: disk.models, isFallback: false, fetchedAt: disk.fetchedAt || Date.now() }
+    return state.cachedCatalog
   }
 
-  if (cliPath) startCatalogWarm(cliPath)
-  cachedCatalog = { models: FALLBACK_MODELS, isFallback: true, fetchedAt: 0 }
-  return cachedCatalog
+  if (cliPath) startCatalogWarm(cliPath, account)
+  state.cachedCatalog = { models: FALLBACK_MODELS, isFallback: true, fetchedAt: 0 }
+  return state.cachedCatalog
+}
+
+function freshCatalog(catalog) {
+  return !!catalog && !catalog.isFallback && Date.now() - catalog.fetchedAt <= CATALOG_CACHE_TTL_MS
+}
+
+function catalogLists(catalog, requestedModel) {
+  const id = requestedModel.trim().split("/").at(-1).replace(/\[1m\]$/i, "")
+  const base = id.replace(/-(?:minimal|low|medium|high|xhigh|max)$/i, "")
+  return catalog.models.some((model) => model.id === id || model.id === base)
+}
+
+function anotherAccountLists(currentKey, requestedModel) {
+  const catalogs = listCachedAccountCatalogs()
+  for (const [key, state] of catalogStates) {
+    if (freshCatalog(state.cachedCatalog)) catalogs.set(key, state.cachedCatalog)
+  }
+  return [...catalogs].some(([key, catalog]) => key !== currentKey && catalogLists(catalog, requestedModel))
 }
 
 export function resolveModelSpec(catalog, rawModel) {
@@ -229,25 +558,148 @@ function streamResponse(sse, body, rawModel) {
 }
 
 export async function resetBridgeStateForTests() {
-  if (warmingPromise) {
-    try {
-      await warmingPromise
-    } catch {}
+  poolGeneration++
+  await resetSessionLedgerForTests()
+  await cancelPendingOAuthLogin()
+  const activeWarmups = [...catalogStates.values()].map(s => s.warmingPromise).filter(Boolean)
+  if (activeWarmups.length > 0) {
+    await Promise.allSettled(activeWarmups)
   }
-  for (const [, proc] of [...sessionPool]) {
-    await proc.stop()
-  }
+  const procs = new Set([
+    ...sessionPool.values(),
+    ...[...startingSlots.values()].map(entry => entry.proc).filter(Boolean),
+  ])
   sessionPool.clear()
+  startingSlots.clear()
+  for (const proc of procs) {
+    await proc.stop().catch(() => {})
+  }
+  if (pendingStops.size > 0) {
+    await Promise.allSettled([...pendingStops])
+  }
+  await resetSessionLedgerForTests()
   convLocks.clear()
-  cachedCatalog = null
-  warmingPromise = null
-  lastCatalogError = ""
+  catalogStates.clear()
+  defaultAccountSeen.clear()
+  invalidateDefaultAuthCache()
+}
+
+const IMPORT_FROM_EN = "Choose or paste JSON exported by `opencode auth export google-ai-plan` (or `opencode auth export`). Each Google AI plan account is imported into its own isolated OpenCode profile."
+const IMPORT_FROM_LOCALES = {
+  zh: "选择或粘贴由 `opencode auth export google-ai-plan`（或 `opencode auth export`）导出的 JSON。每个 Google AI 订阅账号都会导入到独立的隔离 OpenCode 目录中。",
+  "zh-TW": "選擇或貼上由 `opencode auth export google-ai-plan`（或 `opencode auth export`）匯出的 JSON。每個 Google AI 訂閱帳號都會匯入至獨立的隔離 OpenCode 目錄中。",
+  ja: "`opencode auth export google-ai-plan`（または `opencode auth export`）で出力した JSON を選択または貼り付けてください。各 Google AI プランアカウントは独立した OpenCode プロファイルに取り込まれます。",
+}
+
+function buildAuthSuccess(info, profileId = "") {
+  const metadata = {
+    ...(info.email ? { email: info.email } : {}),
+    ...(info.sub ? { sub: info.sub } : {}),
+    ...(info.credentialId ? { credentialId: info.credentialId } : {}),
+    ...(profileId ? { profileId } : {}),
+  }
+  return {
+    type: "success",
+    key: profileId ? `opencode-acp:${profileId}` : "opencode-acp",
+    ...(info.email ? { accountId: info.email } : {}),
+    ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+  }
+}
+
+async function importExportedAccounts(texts) {
+  const rawTexts = Array.isArray(texts) ? texts : [texts]
+  const creds = []
+  const seen = new Set()
+  for (const text of rawTexts) {
+    for (const cred of parseExportedCredentials(text)) {
+      const dedupKey = identityKeyOf(cred.email, cred.sub, cred.id)
+      if (dedupKey !== "unnamed" && seen.has(dedupKey)) continue
+      if (dedupKey !== "unnamed") seen.add(dedupKey)
+      creds.push(cred)
+    }
+  }
+  if (creds.length === 0) {
+    return {
+      type: "failed",
+      error: "No Google AI plan credentials found. Run `opencode auth export google-ai-plan` to export valid JSON.",
+    }
+  }
+  const cliPath = findOpencodeCli()
+  if (!cliPath) {
+    return {
+      type: "failed",
+      error: "opencode CLI not found. Install OpenCode first.",
+    }
+  }
+
+  const results = []
+  for (const cred of creds) {
+    let profile = null
+    try {
+      profile = newProfile()
+      const account = {
+        profileId: profile.id,
+        dir: profile.dir,
+        email: cred.email,
+        sub: cred.sub,
+        credentialId: cred.id,
+      }
+      const res = await inAccount(account, async () => {
+        const imported = await importCredentials(cliPath, [cred.raw], { standalone: true })
+        if (!imported.ok) {
+          return {
+            type: "failed",
+            error: `Failed to import ${cred.email || cred.label || "account"}: ${imported.error}`,
+            ...(cred.email ? { accountId: cred.email } : {}),
+          }
+        }
+        const info = await resolveProfileAccountInfo(cliPath, { standalone: true })
+        let models = []
+        try {
+          models = await probeAcpCatalog(cliPath)
+        } catch {}
+        if (!info.signedIn && models.length === 0) {
+          return {
+            type: "failed",
+            error: info.error || `Imported credential for ${cred.email || cred.label || "account"} could not be verified.`,
+            ...(cred.email ? { accountId: cred.email } : {}),
+          }
+        }
+        const mergedInfo = {
+          email: info.email || cred.email,
+          sub: info.sub || cred.sub,
+          credentialId: info.credentialId || cred.id,
+        }
+        if (models.length > 0) {
+          const state = getCatalogState(accountKeyOf(account))
+          state.cachedCatalog = { models, isFallback: false, fetchedAt: Date.now() }
+          state.lastCatalogError = ""
+          writeCachedCatalog(models, mergedInfo.email, profile.dir)
+        }
+        return buildAuthSuccess(mergedInfo, profile.id)
+      })
+      if (res.type !== "success") dropProfile(profile.dir)
+      results.push(res)
+    } catch (err) {
+      if (profile) dropProfile(profile.dir)
+      results.push({
+        type: "failed",
+        error: err?.message || `Failed to import ${cred.email || cred.label || "account"}`,
+        ...(cred.email ? { accountId: cred.email } : {}),
+      })
+    }
+  }
+  return results
 }
 
 export async function OpencodeAcpBridgePlugin() {
   return {
     auth: {
       provider: PROVIDER_ID,
+      same: sameAccount,
+      importFrom: IMPORT_FROM_EN,
+      importFroms: IMPORT_FROM_LOCALES,
+      import: texts => importExportedAccounts(texts),
       cli: {
         name: "opencode",
         installed: () => !!findOpencodeCli(),
@@ -276,44 +728,172 @@ export async function OpencodeAcpBridgePlugin() {
             if (!cliPath) {
               return failAuto("opencode CLI not found. Install OpenCode first and run `opencode auth login`.")
             }
-            const authInfo = await probeAuth(cliPath)
-            let models = []
-            try {
-              models = await probeAcpCatalog(cliPath)
-            } catch {}
+            return inAccount(null, async () => {
+              invalidateDefaultAuthCache()
+              const info = await resolveProfileAccountInfo(cliPath, { standalone: false })
+              let models = []
+              try {
+                models = await probeAcpCatalog(cliPath)
+              } catch {}
 
-            if (!authInfo.signedIn && models.length === 0) {
-              return failAuto(
-                authInfo.error
-                  ? `OpenCode is not signed in (${authInfo.error}). Run \`opencode auth login\` first.`
-                  : "OpenCode is not signed in to Google AI plan. Run `opencode auth login` in your terminal first.",
-              )
+              if (!info.signedIn && models.length === 0) {
+                return failAuto(
+                  info.error
+                    ? `OpenCode is not signed in (${info.error}). Run \`opencode auth login\` first, or choose "Add another Google AI plan account (browser)".`
+                    : "OpenCode is not signed in to Google AI plan. Run `opencode auth login` in your terminal first, or choose \"Add another Google AI plan account (browser)\".",
+                )
+              }
+
+              if (hasOtherDefaultAccount(info.email, info.sub, info.credentialId)) {
+                if (!info.activeCred) {
+                  return failAuto(
+                    `Another account already uses the default local OpenCode sign-in. Add ${info.email || "this account"} with "Add another Google AI plan account (browser)" so each account stays isolated.`,
+                  )
+                }
+                let profile = null
+                try {
+                  profile = newProfile()
+                  const isolatedAccount = {
+                    profileId: profile.id,
+                    dir: profile.dir,
+                    email: info.email,
+                    sub: info.sub,
+                    credentialId: info.credentialId,
+                  }
+                  const imported = await inAccount(isolatedAccount, () =>
+                    importCredentials(cliPath, [info.activeCred.raw], { standalone: true }),
+                  )
+                  if (!imported.ok) {
+                    dropProfile(profile.dir)
+                    return failAuto(`Could not isolate local OpenCode account (${imported.error}). Use "Add another Google AI plan account (browser)" instead.`)
+                  }
+                  if (models.length > 0) {
+                    const state = getCatalogState(accountKeyOf(isolatedAccount))
+                    state.cachedCatalog = { models, isFallback: false, fetchedAt: Date.now() }
+                    state.lastCatalogError = ""
+                    writeCachedCatalog(models, info.email, profile.dir)
+                  }
+                  return {
+                    url: "",
+                    instructions: "",
+                    method: "auto",
+                    callback: async () => buildAuthSuccess(info, profile.id),
+                  }
+                } catch (err) {
+                  if (profile) dropProfile(profile.dir)
+                  return failAuto(`Could not isolate local OpenCode account: ${err.message}`)
+                }
+              }
+
+              defaultAccountSeen.add(identityKeyOf(info.email, info.sub, info.credentialId))
+              if (models.length > 0) {
+                const state = getCatalogState("default")
+                state.cachedCatalog = { models, isFallback: false, fetchedAt: Date.now() }
+                state.lastCatalogError = ""
+                writeCachedCatalog(models, info.email, null)
+              }
+
+              return {
+                url: "",
+                instructions: "",
+                method: "auto",
+                callback: async () => buildAuthSuccess(info, ""),
+              }
+            })
+          },
+        },
+        {
+          type: "oauth",
+          label: "Add another Google AI plan account (browser)",
+          labels: {
+            zh: "浏览器登录添加 Google AI 订阅账号",
+            "zh-TW": "瀏覽器登入新增 Google AI 訂閱帳號",
+            ja: "ブラウザで別の Google AI プランアカウントを追加",
+          },
+          authorize: async () => {
+            const failAuto = error => ({
+              url: "",
+              instructions: error,
+              method: "auto",
+              callback: async () => ({
+                type: "failed",
+                error,
+              }),
+            })
+
+            const cliPath = findOpencodeCli()
+            if (!cliPath) {
+              return failAuto("opencode CLI not found. Install OpenCode first.")
             }
 
-            if (models.length > 0) {
-              cachedCatalog = { models, isFallback: false, fetchedAt: Date.now() }
-              lastCatalogError = ""
-              writeCachedCatalog(models, authInfo.email)
+            let profile = null
+            try {
+              profile = newProfile()
+            } catch (err) {
+              return failAuto(`Could not create isolated profile folder: ${err.message}`)
+            }
+
+            const login = await startOAuthLogin(cliPath, profile.dir, {
+              spawnOpencode,
+              killProcessTree,
+              onAbandon: () => dropProfile(profile.dir),
+            })
+            if (login.error) {
+              dropProfile(profile.dir)
+              return failAuto(login.error)
             }
 
             return {
-              url: "",
-              instructions: "",
-              method: "auto",
-              callback: async () => ({
-                type: "success",
-                key: "opencode-acp",
-                ...(authInfo.email ? { metadata: { email: authInfo.email } } : {}),
-              }),
+              url: login.url,
+              instructions: login.instructions,
+              method: login.mode,
+              callback: async (code, opts = {}) => {
+                const done = await login.finish(code, { signal: opts?.signal })
+                if (!done.ok) {
+                  dropProfile(profile.dir)
+                  return { type: "failed", error: done.error || "Google sign-in failed." }
+                }
+                const account = {
+                  profileId: profile.id,
+                  dir: profile.dir,
+                  email: "",
+                  sub: "",
+                  credentialId: "",
+                }
+                return inAccount(account, async () => {
+                  const info = await resolveProfileAccountInfo(cliPath, { standalone: true })
+                  let models = []
+                  try {
+                    models = await probeAcpCatalog(cliPath)
+                  } catch {}
+                  if (!info.signedIn && models.length === 0) {
+                    dropProfile(profile.dir)
+                    return {
+                      type: "failed",
+                      error: info.error || "Google sign-in completed, but no Google AI plan credentials were saved.",
+                    }
+                  }
+                  if (models.length > 0) {
+                    const state = getCatalogState(accountKeyOf(account))
+                    state.cachedCatalog = { models, isFallback: false, fetchedAt: Date.now() }
+                    state.lastCatalogError = ""
+                    writeCachedCatalog(models, info.email, profile.dir)
+                  }
+                  return buildAuthSuccess(info, profile.id)
+                })
+              },
             }
           },
         },
       ],
-      loader: async () => {
+      loader: async getAuth => {
+        const account = await accountOfAuth(getAuth)
+        const accountKey = accountKeyOf(account)
         return {
           baseURL: "opencode-acp://local",
-          apiKey: "opencode-acp",
+          apiKey: account.profileId ? `opencode-acp:${account.profileId}` : "opencode-acp",
           fetch: async (fetchInput, init = {}) => {
+           return inAccount(account, async () => {
             const requestUrl = typeof fetchInput === "string"
               ? fetchInput
               : fetchInput instanceof URL
@@ -340,153 +920,341 @@ export async function OpencodeAcpBridgePlugin() {
             if (!cliPath) {
               return jsonError(503, "opencode CLI not found on this machine", "cli_not_found")
             }
+            if (account.missingProfile || (account.profileId && (!account.dir || !isExistingProfileDir(account.dir)))) {
+              return jsonError(
+                401,
+                "opencode-acp: isolated OpenCode account profile is missing; sign in again in Magpie.",
+                "auth_expired",
+                { headers: { "X-Magpie-Sign-In": "expired" } },
+              )
+            }
+            if (!account.profileId) {
+              const match = await verifyDefaultAccountMatch(cliPath, account)
+              if (!match.ok) {
+                return jsonError(401, match.error, "auth_expired", {
+                  headers: { "X-Magpie-Sign-In": "expired" },
+                })
+              }
+            }
 
             let body
             try {
               const raw = await readBodyText(fetchInput, init)
               body = JSON.parse(raw)
               validateBody(body)
+              body = canonicalBody(body)
             } catch (error) {
               return jsonError(error.statusCode ?? 400, error.message, error.code, { noRetry: error.noRetry })
             }
 
             const rawModel = String(body.model || "")
-            const catalog = await loadModelCatalog(cliPath)
+            if (promptSuggestionAsk(body)) {
+              const sse = makeAnthropicSseController({ model: rawModel, inputTokens: estimateInputTokens(body) })
+              sse.finish({ stopReason: "end_turn" })
+              return streamResponse(sse, body, rawModel)
+            }
+            const catalog = await loadModelCatalog(cliPath, { account })
+            if (rawModel && freshCatalog(catalog) && !catalogLists(catalog, rawModel) && anotherAccountLists(accountKey, rawModel)) {
+              return jsonError(400, "opencode-acp: model " + rawModel + " is unavailable to this account; another signed-in account lists it", "model_unavailable")
+            }
             const { model, suffixEffort } = resolveModelSpec(catalog, rawModel)
             const effortHeader = requestHeader(fetchInput, init, "x-magpie-effort")
             const { thinkingEnabled, effort } = requestedEffort(body, effortHeader, suffixEffort)
 
             const instructions = extractInstructions(body)
-            const sessionHeader = requestHeader(fetchInput, init, "x-magpie-session")
-            const subagentHeader = requestHeader(fetchInput, init, "x-magpie-subagent")
-            const workDir = requestHeader(fetchInput, init, "x-magpie-work-dir")
-            const sessionScope = [sessionHeader, subagentHeader].filter(Boolean).join(":")
-            const convKey = conversationKey(body, sessionScope, workDir, instructions)
+            const subagent = requestHeader(fetchInput, init, "x-magpie-subagent")
+            const workDir = namedWorkDirectory(body, requestHeader(fetchInput, init, "x-magpie-work-dir"))
+            let sessionScope = requestSessionScope(fetchInput, init, body)
+            if (subagent && agentSummaryAsk(body)) sessionScope += AGENT_SUMMARY_SCOPE
+            const baseConvKey = conversationKey(body, sessionScope, workDir, instructions)
+            const convKey = account.profileId ? `acct:${account.profileId}:${baseConvKey}` : baseConvKey
 
-            const tools = normalizeToolCatalog(body.tools)
             const inputTokens = estimateInputTokens(body)
             const { history, toolResults, nonToolBlocks, lastBlocks, isUserLast } = trailingMessages(body.messages)
             const effectiveModelId = rawModel || model.id
+            const signal = init.signal ?? fetchInput?.signal
+            const requestModelKey = suffixEffort ? `${model.acpId}#${suffixEffort}` : model.acpId
+            const forkedSlotKey = `${convKey}#m:${requestModelKey}`
+            const isFreshOpening = history.length === 0 && isUserLast && toolResults.length === 0
 
             try {
-              const step = await withConvLock(convKey, async () => {
-                await pruneIdleSessions()
-                const existing = sessionPool.get(convKey)
+              const tools = normalizeToolCatalog(body.tools, body.tool_choice)
+              const directive = toolChoiceDirective(body.tool_choice, tools)
+              const reminders = outputFormatReminder(body)
+              if (directive) reminders.push({ type: "text", text: directive })
+              const lockKey = JSON.stringify([accountKey, sessionScope, workDir, instructions])
+              const step = await withConvLock(lockKey, async () => {
+                pruneIdleSessions()
+                const local = sessionsForBase(convKey)
+                const liveSessions = [...local]
+                for (const [slotKey, proc] of sessionPool) {
+                  if (proc.baseConvKey === convKey || proc.accountKey !== accountKey || proc.sessionScope !== sessionScope ||
+                      proc.instructions !== instructions || proc.workDir !== workDir) continue
+                  if (proc.matchesHistoryPrefix(history) || proc.matchRenamedToolResults(history, toolResults) ||
+                      (proc.turn?.waitingCalls.size && movedOnVerdict(proc.turn.waitingCalls.keys(), body.messages)) ||
+                      toolResults.some((block) => proc.turn?.waitingCalls.has(block.tool_use_id))) liveSessions.push([slotKey, proc])
+                }
 
                 // 1. Continue an active tool_use turn waiting for tool_result blocks.
-                if (existing && !existing.dead && existing.turn) {
-                  if (
-                    existing.workDir === workDir
-                    && existing.instructions === instructions
-                    && existing.matchesWaitingToolResults(toolResults)
-                  ) {
-                    const turn = existing.turn
-                    await existing.updateTools(tools)
+                if (toolResults.length > 0) {
+                  const owners = [...sessionPool.values()].filter((proc) =>
+                    toolResults.some((block) => proc.turn?.waitingCalls.has(block.tool_use_id)))
+                  const matches = liveSessions.flatMap(([slotKey, proc]) => {
+                    if (!proc.turn || proc.workDir !== workDir || proc.instructions !== instructions) return []
+                    const selected = proc.matchesWaitingToolResults(toolResults) ? toolResults :
+                      owners.length === 0 ? proc.matchRenamedToolResults(history, toolResults) : null
+                    return selected ? [{ slotKey, proc, selected }] : []
+                  })
+                  if ((owners.length > 0 && (owners.length !== 1 || matches.length !== 1)) || matches.length > 1) {
+                    throw new BridgeError(409, "opencode-acp: tool results do not match a single waiting turn", "tool_result_mismatch")
+                  }
+                  if (matches.length === 1) {
+                    const { slotKey, proc, selected } = matches[0]
+                    const turn = proc.turn
+                    await proc.updateTools(tools)
                     const sse = makeAnthropicSseController({
                       model: effectiveModelId,
                       inputTokens,
-                      onCancel: () => void existing.cancelTurn(turn),
-                      onFirstEvent: () => existing.notifyStreamStarted(turn),
+                      onCancel: () => void proc.cancelTurn(turn),
+                      onFirstEvent: () => proc.notifyStreamStarted(turn),
                     })
-                    existing.attachTurnStream(turn, sse, {
-                      thinkingEnabled,
-                      signal: init.signal,
-                    })
-                    const delivered = existing.continueWith(turn, toolResults, nonToolBlocks, body.messages)
-                    if (delivered > 0) {
-                      return { proc: existing, sse, stepReady: turn.stepReady }
+                    proc.attachTurnStream(turn, sse, { thinkingEnabled, signal })
+                    const continuationExtras = reminders.length ? [...nonToolBlocks, ...reminders] : nonToolBlocks
+                    if (proc.continueWith(turn, selected, continuationExtras, body.messages) > 0) {
+                      return { kind: "ready", slotKey, proc, sse, stepReady: turn.stepReady }
                     }
                   }
-
-                  // Reject concurrent turn when conversation already has an active in-flight stream.
-                  if (!existing.turn.done && !existing.turn.waitingCalls.size && !existing.turn.cancelRequested) {
-                    throw new BridgeError(503, "opencode-acp: this conversation already has an active response", "busy")
+                  const problem = replayHistoryProblem(body, toolResults)
+                  if (problem) {
+                    throw new BridgeError(400, `opencode-acp: incomplete tool history (${problem})`, "tool_history_incomplete", { noRetry: true })
                   }
-
-                  // Stale / mismatched tool_use turn: tear it down and replay cleanly below.
-                  sessionPool.delete(convKey)
-                  await existing.stop()
                 }
 
                 // 2. Reuse idle session if prefix history, instructions, and workDir match.
-                if (
-                  existing
-                  && !existing.dead
-                  && !existing.turn
-                  && isUserLast
-                  && existing.workDir === workDir
-                  && existing.instructions === instructions
-                  && toolResults.length === 0
-                  && existing.matchesIdlePrefix(history)
-                ) {
-                  await existing.updateTools(tools)
-                  await existing.configureModelAndEffort(model.acpId, { thinkingEnabled, effort })
+                if (isUserLast && toolResults.length === 0 && history.length > 0) {
+                  const idleCandidates = liveSessions.filter(([, proc]) =>
+                    !proc.turn
+                    && proc.workDir === workDir
+                    && proc.instructions === instructions
+                    && proc.matchesIdlePrefix(history)
+                  )
+                  const chosen = idleCandidates.find(([, proc]) => proc.activeModelKey === requestModelKey)
+                    || idleCandidates[0]
+                  if (chosen) {
+                    const [slotKey, proc] = chosen
+                    await proc.updateTools(tools)
+                    await proc.configureModelAndEffort(model.acpId, { thinkingEnabled, effort })
+                    proc.activeModelKey = requestModelKey
+                    let turn = null
+                    const sse = makeAnthropicSseController({
+                      model: effectiveModelId,
+                      inputTokens,
+                      onCancel: () => void proc.cancelTurn(turn || undefined),
+                      onFirstEvent: () => proc.notifyStreamStarted(turn || undefined),
+                    })
+                    const parts = [...blockToAcpParts(lastBlocks), ...reminders]
+                    turn = proc.startTurn(
+                      parts.length ? parts : [{ type: "text", text: "" }],
+                      body.messages,
+                      sse,
+                      { thinkingEnabled, signal },
+                    )
+                    turn.promptPromise?.finally(() => trimIdleOverflow(accountKey))
+                    return { kind: "ready", slotKey, proc, sse, stepReady: turn.stepReady }
+                  }
+                }
+
+                // 3. Guard against concurrent active turns, pick slot, and reserve spawn outside the lock.
+                if (signal?.aborted) {
+                  throw new BridgeError(499, "opencode-acp: request aborted", "request_aborted", { noRetry: true })
+                }
+
+                const toStop = []
+                for (const [key, proc] of liveSessions) {
+                  if (proc.turn?.cancelRequested || (toolResults.length && !isActiveStream(proc) &&
+                      proc.turn?.waitingCalls.size && movedOnVerdict(proc.turn.waitingCalls.keys(), body.messages))) {
+                    if (sessionPool.get(key) === proc) sessionPool.delete(key)
+                    toStop.push(proc)
+                  }
+                }
+                const primary = sessionPool.get(convKey)
+                let slotKey = convKey
+
+                if (isFreshOpening) {
+                  if (
+                    startsForBase(convKey).some(([, entry]) => entry.modelKey === requestModelKey)
+                    || liveSessions.some(([, proc]) => isActiveStream(proc) && proc.activeModelKey === requestModelKey)
+                  ) {
+                    throw new BridgeError(503, "opencode-acp: this conversation already has an active response", "busy")
+                  }
+                  const primaryBusyWithOtherModel =
+                    startingSlots.has(convKey)
+                    || (isOccupiedTurn(primary) && primary.activeModelKey !== requestModelKey)
+                  slotKey = primaryBusyWithOtherModel ? forkedSlotKey : convKey
+                } else {
+                  if (
+                    startingSlots.has(convKey)
+                    || isActiveStream(primary)
+                    || liveSessions.some(([key, proc]) => key !== convKey && key !== forkedSlotKey && isActiveStream(proc) && proc.matchesHistoryPrefix(history))
+                    || startingSlots.has(forkedSlotKey)
+                    || isActiveStream(sessionPool.get(forkedSlotKey))
+                  ) {
+                    throw new BridgeError(503, "opencode-acp: this conversation already has an active response", "busy")
+                  }
+                  const forked = forkedSlotKey !== convKey ? sessionPool.get(forkedSlotKey) : null
+                  if (forked && isOccupiedTurn(primary) && primary.activeModelKey !== requestModelKey) {
+                    slotKey = forkedSlotKey
+                  }
+                }
+
+                if (startingSlots.has(slotKey)) {
+                  throw new BridgeError(503, "opencode-acp: this conversation already has an active response", "busy")
+                }
+
+                const replaced = sessionPool.get(slotKey)
+                if (replaced) {
+                  sessionPool.delete(slotKey)
+                  toStop.push(replaced)
+                }
+
+                if (slotKey === convKey && forkedSlotKey !== convKey) {
+                  const staleForked = sessionPool.get(forkedSlotKey)
+                  if (staleForked && (staleForked.dead || !staleForked.turn)) {
+                    sessionPool.delete(forkedSlotKey)
+                    toStop.push(staleForked)
+                  }
+                }
+
+                collectEvictionsForSpawn(toStop, accountKey)
+
+                const reservation = {
+                  baseConvKey: convKey,
+                  modelKey: requestModelKey,
+                  accountKey,
+                  proc: null,
+                  generation: poolGeneration,
+                }
+                startingSlots.set(slotKey, reservation)
+                return { kind: "spawn", slotKey, reservation, toStop }
+              })
+
+              if (step.kind === "spawn") {
+                const { slotKey, reservation, toStop } = step
+                const ensureReservationActive = () => {
+                  if (signal?.aborted) {
+                    throw new BridgeError(499, "opencode-acp: request aborted", "request_aborted", { noRetry: true })
+                  }
+                  if (poolGeneration !== reservation.generation || startingSlots.get(slotKey) !== reservation) {
+                    throw new BridgeError(503, "opencode-acp: session startup cancelled", "startup_cancelled", { noRetry: true })
+                  }
+                }
+
+                let proc = null
+                let onAbortDuringStart = null
+                try {
+                  if (toStop.length > 0) {
+                    await Promise.all(toStop.map(p => p.stop().catch(() => {})))
+                  }
+                  ensureReservationActive()
+
+                  proc = new OpencodeAcpSession({
+                    cliPath,
+                    convKey: slotKey,
+                    workDir,
+                    instructions,
+                    tools,
+                  })
+                  proc.baseConvKey = convKey
+                  proc.activeModelKey = requestModelKey
+                  proc.accountKey = accountKey
+                  proc.sessionScope = sessionScope
+                  proc.onCancelled = () => {
+                    if (proc.historyInvalid && !proc.turn && sessionPool.get(slotKey) === proc) {
+                      sessionPool.delete(slotKey)
+                      stopSessionInBackground(proc)
+                    }
+                  }
+                  reservation.proc = proc
+
+                  if (signal) {
+                    onAbortDuringStart = () => {
+                      void proc.stop().catch(() => {})
+                    }
+                    signal.addEventListener("abort", onAbortDuringStart, { once: true })
+                  }
+
+                  await proc.start()
+                  ensureReservationActive()
+
+                  await proc.configureModelAndEffort(model.acpId, { thinkingEnabled, effort })
+                  ensureReservationActive()
+
+                  if (onAbortDuringStart && signal) {
+                    signal.removeEventListener("abort", onAbortDuringStart)
+                    onAbortDuringStart = null
+                  }
+
                   let turn = null
                   const sse = makeAnthropicSseController({
                     model: effectiveModelId,
                     inputTokens,
-                    onCancel: () => void existing.cancelTurn(turn || undefined),
-                    onFirstEvent: () => existing.notifyStreamStarted(turn || undefined),
+                    onCancel: () => void proc.cancelTurn(turn || undefined),
+                    onFirstEvent: () => proc.notifyStreamStarted(turn || undefined),
                   })
-                  const parts = blockToAcpParts(lastBlocks)
-                  turn = existing.startTurn(
-                    parts.length ? parts : [{ type: "text", text: "" }],
-                    body.messages,
-                    sse,
-                    { thinkingEnabled, signal: init.signal },
-                  )
-                  return { proc: existing, sse, stepReady: turn.stepReady }
+                  const replayParts = [...formatConversationReplay(body.messages), ...reminders]
+                  turn = proc.startTurn(replayParts, body.messages, sse, {
+                    thinkingEnabled,
+                    signal,
+                  })
+                  turn.promptPromise?.finally(() => trimIdleOverflow(accountKey))
+
+                  startingSlots.delete(slotKey)
+                  sessionPool.set(slotKey, proc)
+                  trimIdleOverflow(accountKey)
+                  step.proc = proc
+                  step.sse = sse
+                  step.stepReady = turn.stepReady
+                } catch (err) {
+                  if (onAbortDuringStart && signal) {
+                    signal.removeEventListener("abort", onAbortDuringStart)
+                    onAbortDuringStart = null
+                  }
+                  if (startingSlots.get(slotKey) === reservation) {
+                    startingSlots.delete(slotKey)
+                  }
+                  if (proc) {
+                    await proc.stop().catch(() => {})
+                  }
+                  if (signal?.aborted && !(err instanceof BridgeError && err.statusCode === 499)) {
+                    throw new BridgeError(499, "opencode-acp: request aborted", "request_aborted", { noRetry: true })
+                  }
+                  throw err
                 }
-
-                // 3. Start a fresh ACP session and replay conversation messages if needed.
-                if (existing) {
-                  sessionPool.delete(convKey)
-                  await existing.stop()
-                }
-                await evictOldestIdleIfFull()
-
-                const proc = new OpencodeAcpSession({
-                  cliPath,
-                  convKey,
-                  workDir,
-                  instructions,
-                  tools,
-                })
-                await proc.start()
-                await proc.configureModelAndEffort(model.acpId, { thinkingEnabled, effort })
-                sessionPool.set(convKey, proc)
-
-                let turn = null
-                const sse = makeAnthropicSseController({
-                  model: effectiveModelId,
-                  inputTokens,
-                  onCancel: () => void proc.cancelTurn(turn || undefined),
-                  onFirstEvent: () => proc.notifyStreamStarted(turn || undefined),
-                })
-                const replayParts = formatConversationReplay(body.messages)
-                turn = proc.startTurn(replayParts, body.messages, sse, {
-                  thinkingEnabled,
-                  signal: init.signal,
-                })
-                return { proc, sse, stepReady: turn.stepReady }
-              })
+              }
 
               const ready = await step.stepReady
               if (!ready.ok) {
-                if (step.proc?.dead && sessionPool.get(convKey) === step.proc) {
-                  sessionPool.delete(convKey)
+                if (step.proc?.dead && sessionPool.get(step.slotKey) === step.proc) {
+                  sessionPool.delete(step.slotKey)
+                }
+                if (ready.error?.statusCode === 401 && !account.profileId) {
+                  invalidateDefaultAuthCache()
                 }
                 throw ready.error
               }
 
               return streamResponse(step.sse, body, effectiveModelId)
             } catch (error) {
+              if (error?.statusCode === 401 && !account.profileId) {
+                invalidateDefaultAuthCache()
+              }
               return jsonError(error.statusCode ?? 502, error.message, error.code, {
                 noRetry: error.noRetry,
                 retryAfter: error.retryAfter,
                 headers: error.headers,
               })
             }
+           })
           },
         }
       },
@@ -503,16 +1271,29 @@ export async function OpencodeAcpBridgePlugin() {
     provider: {
       id: PROVIDER_ID,
       npm: NPM_ANTHROPIC,
-      warming: () => warmingPromise,
+      warming: () => {
+        const active = [...catalogStates.values()].map(s => s.warmingPromise).filter(Boolean)
+        if (active.length === 0) return null
+        return active.length === 1 ? active[0] : Promise.allSettled(active)
+      },
       models: async (_given, ctx) => {
+        const account = await accountOfAuth(ctx?.auth)
+        if (account.missingProfile || (account.profileId && (!account.dir || !isExistingProfileDir(account.dir)))) {
+          throw new Error("Isolated OpenCode account profile directory is missing; sign in again in Magpie.")
+        }
         const cliPath = findOpencodeCli()
-        const catalog = await loadModelCatalog(cliPath, { refresh: ctx?.refresh === true })
+        if (cliPath && !account.profileId && ctx?.auth) {
+          const match = await verifyDefaultAccountMatch(cliPath, account)
+          if (!match.ok) throw new Error(match.error)
+        }
+        const state = getCatalogState(accountKeyOf(account))
+        const catalog = await loadModelCatalog(cliPath, { refresh: ctx?.refresh === true, account })
         const out = {}
         if (!cliPath || catalog.isFallback) {
           out[Symbol.for("magpie.fellBack")] = true
           out[Symbol.for("magpie.fellBackWhy")] = !cliPath
             ? "opencode CLI not found on PATH"
-            : (lastCatalogError || "discovering Google AI plan models from opencode acp")
+            : (state.lastCatalogError || "discovering Google AI plan models from opencode acp")
         }
         for (const model of catalog.models) {
           const efforts = Array.isArray(model.efforts) ? model.efforts : []

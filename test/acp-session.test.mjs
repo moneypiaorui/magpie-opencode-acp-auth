@@ -1,7 +1,10 @@
-import { afterEach, describe, it } from "node:test"
+import { after, afterEach, before, describe, it } from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
 import net from "node:net"
+import os from "node:os"
+import path from "node:path"
+import { resetSessionLedgerForTests } from "../lib/session-ledger.mjs"
 import {
   BridgeError,
   makeAnthropicSseController,
@@ -40,6 +43,18 @@ function rawControlSend(port, payloadStr) {
 }
 
 describe("lib/acp-session.mjs unit & session lifecycle", () => {
+  const previousStateDir = process.env.OPENCODE_ACP_STATE_DIR
+  let stateDir
+  before(() => {
+    stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-acp-state-"))
+    process.env.OPENCODE_ACP_STATE_DIR = stateDir
+  })
+  after(async () => {
+    await resetSessionLedgerForTests()
+    if (previousStateDir === undefined) delete process.env.OPENCODE_ACP_STATE_DIR
+    else process.env.OPENCODE_ACP_STATE_DIR = previousStateDir
+    fs.rmSync(stateDir, { recursive: true, force: true })
+  })
   afterEach(async () => {
     for (const s of [...activeSessions]) {
       await s.stop()
@@ -65,8 +80,15 @@ describe("lib/acp-session.mjs unit & session lifecycle", () => {
       const err = classifyAcpError(msg)
       assert.equal(err.statusCode, 401, `expected 401 for: ${msg}`)
       assert.equal(err.code, "auth_expired")
-      assert.equal(err.noRetry, true)
+      assert.equal(err.noRetry, false)
       assert.equal(err.headers["X-Magpie-Sign-In"], "expired")
+    }
+
+    for (const msg of ["Account is disabled", "PERMISSION_DENIED: forbidden", "region not supported"]) {
+      const err = classifyAcpError(msg)
+      assert.equal(err.statusCode, 403, `expected 403 for: ${msg}`)
+      assert.equal(err.code, "permission_error")
+      assert.equal(err.noRetry, false)
     }
 
     for (const msg of ["RESOURCE_EXHAUSTED", "HTTP 429", "Too Many Requests", "quota exceeded"]) {
@@ -75,6 +97,10 @@ describe("lib/acp-session.mjs unit & session lifecycle", () => {
       assert.equal(err.code, "rate_limit_error")
       assert.equal(err.noRetry, false)
     }
+    assert.equal(classifyAcpError("429 Too Many Requests: retry-after: 45").retryAfter, 45)
+    assert.equal(classifyAcpError("quota exhausted, resets after 2m").retryAfter, 120)
+    assert.equal(classifyAcpError("quota exhausted, resets in 1h").retryAfter, 3600)
+    assert.equal(classifyAcpError("quota exhausted, resets after 15s").retryAfter, 15)
 
     for (const msg of ["server overloaded", "503 Service Unavailable", "HTTP 529", "at capacity"]) {
       const err = classifyAcpError(msg)
@@ -327,4 +353,59 @@ describe("lib/acp-session.mjs unit & session lifecycle", () => {
     assert.equal(parsedStop.errors[0]?.type, "overloaded_error")
     assert.match(parsedStop.errors[0]?.message || "", /Session closed/)
   })
+
+  it("invalidates a cancelled session while keeping a responsive child alive", async () => {
+    const proc = new OpencodeAcpSession({ cliPath: MOCK_ACP_PATH, convKey: "cancel-contract" })
+    await proc.start()
+    const sse = makeAnthropicSseController({ model: "gemini-4-neon" })
+    const turn = proc.startTurn([{ type: "text", text: "[TEST:SLOW_CANCEL]" }], [{ role: "user", content: "slow" }], sse)
+    await turn.stepReady
+    const cancelled = proc.cancelTurn(turn)
+    assert.equal(turn.cancelRequested, true)
+    assert.equal(proc.historyInvalid, true)
+    assert.deepEqual(proc.expectedMessages, [])
+    await cancelled
+    assert.equal(proc.turn, null)
+    assert.equal(proc.dead, false)
+    assert.equal(turn.done, true)
+    assert.equal(sse.isClosed(), true)
+    assert.equal(proc.matchesIdlePrefix([]), false)
+  })
+
+  it("stops a child that acknowledges cancel without settling the prompt", async () => {
+    await withEnv({ MOCK_ACP_WEDGED_CANCEL: "1" }, async () => {
+      const proc = new OpencodeAcpSession({ cliPath: MOCK_ACP_PATH, convKey: "wedged-cancel" })
+      await proc.start()
+      const sse = makeAnthropicSseController({ model: "gemini-4-neon" })
+      const turn = proc.startTurn([{ type: "text", text: "[TEST:SLOW_CANCEL]" }], [{ role: "user", content: "slow" }], sse)
+      await turn.stepReady
+      await proc.cancelTurn(turn)
+      assert.equal(proc.dead, true)
+      assert.equal(proc.turn, null)
+      assert.equal(proc.historyInvalid, true)
+      assert.equal(activeSessions.has(proc), false)
+    })
+  })
+
+  it("batches Windows process-tree cleanup before releasing isolated workspaces", () => {
+    const first = new OpencodeAcpSession({ cliPath: MOCK_ACP_PATH, convKey: "reap-first" })
+    const second = new OpencodeAcpSession({ cliPath: MOCK_ACP_PATH, convKey: "reap-second" })
+    const calls = []
+    const dirs = [first, second].map((proc, index) => {
+      proc.child = { pid: 12340 + index }
+      proc.workspaceDir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-win-reap-"))
+      return proc.workspaceDir
+    })
+    reapAllSessionsSync({
+      platform: "win32",
+      spawn(file, args) {
+        assert.ok(dirs.every((dir) => fs.existsSync(dir)))
+        calls.push([file, args])
+      },
+    })
+    assert.deepEqual(calls, [["taskkill", ["/T", "/F", "/PID", "12340", "/PID", "12341"]]])
+    assert.ok(dirs.every((dir) => !fs.existsSync(dir)))
+    assert.equal(activeSessions.size, 0)
+  })
+
 })

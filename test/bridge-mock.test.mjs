@@ -54,6 +54,7 @@ describe("OpencodeAcpBridgePlugin mock ACP integration", () => {
   let prevAuthStderrFail
   let prevCatalogFail
 
+  const previousStateDir = process.env.OPENCODE_ACP_STATE_DIR
   before(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-bridge-test-"))
     logFile = path.join(tmpDir, "mock-acp.jsonl")
@@ -65,6 +66,7 @@ describe("OpencodeAcpBridgePlugin mock ACP integration", () => {
     prevAuthStderrFail = process.env.MOCK_ACP_AUTH_STDERR_FAIL
     prevCatalogFail = process.env.MOCK_ACP_CATALOG_FAIL
 
+    process.env.OPENCODE_ACP_STATE_DIR = path.join(tmpDir, "state")
     process.env.OPENCODE_ACP_BIN = MOCK_CLI
     process.env.OPENCODE_ACP_CATALOG_CACHE = cacheFile
     process.env.MOCK_ACP_LOG = logFile
@@ -85,6 +87,8 @@ describe("OpencodeAcpBridgePlugin mock ACP integration", () => {
   })
 
   after(async () => {
+    if (previousStateDir === undefined) delete process.env.OPENCODE_ACP_STATE_DIR
+    else process.env.OPENCODE_ACP_STATE_DIR = previousStateDir
     await resetBridgeStateForTests()
     if (prevBin === undefined) delete process.env.OPENCODE_ACP_BIN
     else process.env.OPENCODE_ACP_BIN = prevBin
@@ -439,7 +443,7 @@ describe("OpencodeAcpBridgePlugin mock ACP integration", () => {
     assert.match(finalText, /\[extra-context-reminder\]/)
   })
 
-  it("prevents MCP deadlocks when a client omits one of multiple parallel tool_result blocks and replaces stale waiting turns on fresh prompts", async () => {
+  it("rejects partial tool results without disturbing the waiting calls and replaces abandoned turns", async () => {
     const plugin = await OpencodeAcpBridgePlugin()
     const client = await plugin.auth.loader()
     const tools = [
@@ -476,11 +480,22 @@ describe("OpencodeAcpBridgePlugin mock ACP integration", () => {
         ],
       }),
     })
-    assert.equal(r2.status, 200)
-    const m2 = await r2.json()
-    const text2 = m2.content.find(b => b.type === "text")?.text || ""
-    assert.match(text2, /bError=true/)
-    assert.match(text2, /client did not return a tool_result/)
+    assert.equal(r2.status, 409)
+    assert.equal((await r2.json()).error.code, "tool_result_mismatch")
+    const retry = await client.fetch("http://opencode-acp.local/v1/messages", {
+      method: "POST",
+      headers: headersOmit,
+      body: JSON.stringify({
+        model: "gemini-4-neon", stream: false, tools,
+        messages: [initMsg, { role: "assistant", content: m1.content }, {
+          role: "user",
+          content: m1.content.filter((block) => block.type === "tool_use")
+            .map((block) => ({ type: "tool_result", tool_use_id: block.id, content: "matched" })),
+        }],
+      }),
+    })
+    assert.equal(retry.status, 200)
+    assert.equal((await retry.json()).stop_reason, "end_turn")
 
     // 2. Stale waiting tool_use turn replaced cleanly when user abandons tool call and sends a plain prompt
     const headersStale = { "x-magpie-session": "sess-stale-tool" }
@@ -639,7 +654,7 @@ describe("OpencodeAcpBridgePlugin mock ACP integration", () => {
     })
     assert.equal(r401.status, 401)
     assert.equal(r401.headers.get("X-Magpie-Sign-In"), "expired")
-    assert.equal(r401.headers.get("X-Magpie-No-Retry"), "true")
+    assert.equal(r401.headers.get("X-Magpie-No-Retry"), null)
     const b401 = await r401.json()
     assert.equal(b401.error.type, "authentication_error")
 
@@ -883,5 +898,864 @@ describe("OpencodeAcpBridgePlugin mock ACP integration", () => {
     assert.equal(activeSessions.size, 16, "pool must remain capped at 16 active sessions")
     const logs = readJsonLines(logFile)
     assert.equal(logs.filter(e => e.event === "session_delete").length, 1, "exactly 1 LRU idle session should be evicted")
+
+    // Concurrent burst at capacity: 3 new sessions evict 3 oldest idle slots and stay capped at 16
+    const burstResps = await Promise.all([17, 18, 19].map(idx =>
+      client.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        headers: { "x-magpie-session": `pool-slot-${idx}` },
+        body: JSON.stringify({
+          model: "gemini-4-neon",
+          stream: false,
+          messages: [{ role: "user", content: `Init slot ${idx}` }],
+        }),
+      }),
+    ))
+    for (const r of burstResps) assert.equal(r.status, 200)
+    assert.equal(activeSessions.size, 16, "concurrent starts at capacity must keep pool capped at 16")
+    assert.equal(readJsonLines(logFile).filter(e => e.event === "session_delete").length, 4)
+
+    // Over-capacity simultaneous burst (20 > 16): excess idle sessions trim back down to 16 after turns finish
+    const overBurst = await Promise.all(Array.from({ length: 20 }, (_, i) =>
+      client.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        headers: { "x-magpie-session": `pool-over-${i}` },
+        body: JSON.stringify({
+          model: "gemini-4-neon",
+          stream: false,
+          messages: [{ role: "user", content: `Overflow slot ${i}` }],
+        }),
+      }),
+    ))
+    for (const r of overBurst) assert.equal(r.status, 200)
+    const deadline = Date.now() + 5000
+    while (activeSessions.size > 16 && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 30))
+    }
+    assert.ok(activeSessions.size <= 16, `over-capacity burst must trim idle sessions back to <= 16 (got ${activeSessions.size})`)
   })
+
+  it("runs concurrent multi-model probes in parallel without 503 busy and avoids idle slot leaks on repeat bursts", async () => {
+    const plugin = await OpencodeAcpBridgePlugin()
+    await plugin.provider.models({}, { refresh: true })
+    const client = await plugin.auth.loader()
+    if (fs.existsSync(logFile)) fs.unlinkSync(logFile)
+
+    const probeModels = [
+      "gemini-4-neon",
+      "gemini-4-hydrogen",
+      "gemini-4-carbon",
+      "gemini-3.5-flash-lite",
+      "gemini-flash-lite-latest",
+    ]
+    const probePayload = model => ({
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model,
+        stream: false,
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    })
+
+    // Burst 1: verify all 5 models succeed and start in parallel rather than serially
+    process.env.MOCK_ACP_START_DELAY_MS = "180"
+    try {
+      const resps = await Promise.all(
+        probeModels.map(m => client.fetch("http://opencode-acp.local/v1/messages", probePayload(m))),
+      )
+      for (let i = 0; i < probeModels.length; i++) {
+        assert.equal(resps[i].status, 200, `probe ${probeModels[i]} should succeed`)
+        const body = await resps[i].json()
+        const text = body.content.find(b => b.type === "text")?.text || ""
+        assert.match(text, new RegExp(`model=google-ai-plan/${probeModels[i].replace(/\./g, "\\.")}`))
+      }
+    } finally {
+      delete process.env.MOCK_ACP_START_DELAY_MS
+    }
+
+    assert.equal(activeSessions.size, 5)
+    const logs = readJsonLines(logFile)
+    const starts = logs.filter(e => e.event === "session_new")
+    const readies = logs.filter(e => e.event === "session_new_ready")
+    assert.equal(starts.length, 5)
+    assert.equal(readies.length, 5)
+    const earliestReadyAt = Math.min(...readies.map(e => e.at))
+    const startedBeforeFirstReady = starts.filter(e => e.at < earliestReadyAt).length
+    assert.ok(
+      startedBeforeFirstReady >= 3,
+      `expected parallel session starts before first ready, got ${startedBeforeFirstReady}/5`,
+    )
+
+    // Burst 2 in reversed order so a previously forked model claims the primary slot first
+    const reversed = [...probeModels].reverse()
+    const resps2 = await Promise.all(
+      reversed.map(m => client.fetch("http://opencode-acp.local/v1/messages", probePayload(m))),
+    )
+    for (let i = 0; i < reversed.length; i++) {
+      assert.equal(resps2[i].status, 200, `repeat probe ${reversed[i]} should succeed`)
+      const body = await resps2[i].json()
+      const text = body.content.find(b => b.type === "text")?.text || ""
+      assert.match(text, new RegExp(`model=google-ai-plan/${reversed[i].replace(/\./g, "\\.")}`))
+    }
+    assert.equal(activeSessions.size, 5, "repeat multi-model probe burst must not leak extra idle sessions")
+  })
+
+  it("rejects duplicate same-model concurrent openings and non-fresh concurrent turns with 503 busy", async () => {
+    const plugin = await OpencodeAcpBridgePlugin()
+    const client = await plugin.auth.loader()
+
+    // 1. Two concurrent fresh openings for the exact same model while starting: one succeeds, one gets 503 busy
+    process.env.MOCK_ACP_START_DELAY_MS = "180"
+    try {
+      const [a, b] = await Promise.all([
+        client.fetch("http://opencode-acp.local/v1/messages", {
+          method: "POST",
+          body: JSON.stringify({
+            model: "gemini-4-neon",
+            stream: false,
+            messages: [{ role: "user", content: "duplicate probe" }],
+          }),
+        }),
+        client.fetch("http://opencode-acp.local/v1/messages", {
+          method: "POST",
+          body: JSON.stringify({
+            model: "gemini-4-neon",
+            stream: false,
+            messages: [{ role: "user", content: "duplicate probe" }],
+          }),
+        }),
+      ])
+      const statuses = [a.status, b.status].sort((x, y) => x - y)
+      assert.deepEqual(statuses, [200, 503])
+      const busyResp = a.status === 503 ? a : b
+      const busyBody = await busyResp.json()
+      assert.equal(busyBody.error.code, "busy")
+    } finally {
+      delete process.env.MOCK_ACP_START_DELAY_MS
+    }
+
+    // 2. Primary stream (gemini-4-neon) + forked stream (gemini-4-carbon) both active on same opening
+    const acPrimary = new AbortController()
+    const acForked = new AbortController()
+    const sharedOpening = { role: "user", content: "[TEST:SLOW_CANCEL]" }
+
+    const primaryResp = await client.fetch("http://opencode-acp.local/v1/messages", {
+      method: "POST",
+      signal: acPrimary.signal,
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        stream: true,
+        messages: [sharedOpening],
+      }),
+    })
+    assert.equal(primaryResp.status, 200)
+    const primaryReader = primaryResp.body.getReader()
+    assert.equal((await primaryReader.read()).done, false)
+
+    const forkedResp = await client.fetch("http://opencode-acp.local/v1/messages", {
+      method: "POST",
+      signal: acForked.signal,
+      body: JSON.stringify({
+        model: "gemini-4-carbon",
+        stream: true,
+        messages: [sharedOpening],
+      }),
+    })
+    assert.equal(forkedResp.status, 200)
+    const forkedReader = forkedResp.body.getReader()
+    assert.equal((await forkedReader.read()).done, false)
+
+    // Duplicate fresh opening on primary model -> 503 busy
+    const dupPrimary = await client.fetch("http://opencode-acp.local/v1/messages", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        stream: false,
+        messages: [sharedOpening],
+      }),
+    })
+    assert.equal(dupPrimary.status, 503)
+    assert.equal((await dupPrimary.json()).error.code, "busy")
+
+    // Duplicate fresh opening on forked model -> 503 busy
+    const dupForked = await client.fetch("http://opencode-acp.local/v1/messages", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "gemini-4-carbon",
+        stream: false,
+        messages: [sharedOpening],
+      }),
+    })
+    assert.equal(dupForked.status, 503)
+    assert.equal((await dupForked.json()).error.code, "busy")
+
+    // Non-fresh follow-up on a different model while primary is actively streaming -> 503 busy
+    const nonFreshOtherModel = await client.fetch("http://opencode-acp.local/v1/messages", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "gemini-3.5-flash-lite",
+        stream: false,
+        messages: [
+          sharedOpening,
+          { role: "assistant", content: "partial" },
+          { role: "user", content: "follow-up while active" },
+        ],
+      }),
+    })
+    assert.equal(nonFreshOtherModel.status, 503)
+    assert.equal((await nonFreshOtherModel.json()).error.code, "busy")
+
+    // Cleanly abort both streams
+    acPrimary.abort()
+    acForked.abort()
+    while (!(await primaryReader.read()).done) {}
+    while (!(await forkedReader.read()).done) {}
+  })
+
+  it("reuses warm session on mid-conversation model switch and routes tool_use/follow-ups on forked sessions", async () => {
+    const plugin = await OpencodeAcpBridgePlugin()
+    await plugin.provider.models({}, { refresh: true })
+    const client = await plugin.auth.loader()
+    if (fs.existsSync(logFile)) fs.unlinkSync(logFile)
+
+    // Part A: single conversation switching models mid-thread reuses 1 warm session
+    const switchHeaders = {
+      "Content-Type": "application/json",
+      "x-magpie-session": "sess-model-switch",
+    }
+    const t1 = await client.fetch("http://opencode-acp.local/v1/messages", {
+      method: "POST",
+      headers: switchHeaders,
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        stream: false,
+        messages: [{ role: "user", content: "Turn 1 on neon" }],
+      }),
+    })
+    assert.equal(t1.status, 200)
+    const m1 = await t1.json()
+    const t2 = await client.fetch("http://opencode-acp.local/v1/messages", {
+      method: "POST",
+      headers: switchHeaders,
+      body: JSON.stringify({
+        model: "gemini-4-carbon",
+        stream: false,
+        messages: [
+          { role: "user", content: "Turn 1 on neon" },
+          { role: "assistant", content: m1.content },
+          { role: "user", content: "Turn 2 switched to carbon" },
+        ],
+      }),
+    })
+    assert.equal(t2.status, 200)
+    const m2 = await t2.json()
+    assert.match(m2.content.find(b => b.type === "text")?.text || "", /model=google-ai-plan\/gemini-4-carbon/)
+    assert.equal(
+      readJsonLines(logFile).filter(e => e.event === "session_new").length,
+      1,
+      "mid-conversation model switch must reuse the warm session without respawning",
+    )
+
+    // Part B: two concurrent tool_use openings on different models fork and both continue + follow up cleanly
+    if (fs.existsSync(logFile)) fs.unlinkSync(logFile)
+    const tools = [
+      { name: "Read", description: "Read file", input_schema: { type: "object", properties: { path: { type: "string" } } } },
+      { name: "Grep", description: "Search", input_schema: { type: "object", properties: { pattern: { type: "string" } } } },
+    ]
+    const toolOpening = { role: "user", content: "[TEST:PARALLEL_TOOLS]" }
+    const [pNeon, pCarbon] = await Promise.all([
+      client.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        body: JSON.stringify({ model: "gemini-4-neon", stream: false, tools, messages: [toolOpening] }),
+      }),
+      client.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        body: JSON.stringify({ model: "gemini-4-carbon", stream: false, tools, messages: [toolOpening] }),
+      }),
+    ])
+    assert.equal(pNeon.status, 200)
+    assert.equal(pCarbon.status, 200)
+    const neonToolMsg = await pNeon.json()
+    const carbonToolMsg = await pCarbon.json()
+    assert.equal(neonToolMsg.stop_reason, "tool_use")
+    assert.equal(carbonToolMsg.stop_reason, "tool_use")
+    const neonCalls = neonToolMsg.content.filter(b => b.type === "tool_use")
+    const carbonCalls = carbonToolMsg.content.filter(b => b.type === "tool_use")
+    assert.equal(neonCalls.length, 2)
+    assert.equal(carbonCalls.length, 2)
+
+    // Continue the forked session (carbon) first while primary (neon) is still waiting on its tool_use calls
+    const carbonRes = await client.fetch("http://opencode-acp.local/v1/messages", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "gemini-4-carbon",
+        stream: false,
+        tools,
+        messages: [
+          toolOpening,
+          { role: "assistant", content: carbonToolMsg.content },
+          {
+            role: "user",
+            content: carbonCalls.map(c => ({ type: "tool_result", tool_use_id: c.id, content: `carbon-${c.name}` })),
+          },
+        ],
+      }),
+    })
+    assert.equal(carbonRes.status, 200)
+    const carbonDone = await carbonRes.json()
+    assert.match(carbonDone.content.find(b => b.type === "text")?.text || "", /TOOLS_DONE.*carbon-Read/)
+
+    // Now continue the primary session (neon)
+    const neonRes = await client.fetch("http://opencode-acp.local/v1/messages", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        stream: false,
+        tools,
+        messages: [
+          toolOpening,
+          { role: "assistant", content: neonToolMsg.content },
+          {
+            role: "user",
+            content: neonCalls.map(c => ({ type: "tool_result", tool_use_id: c.id, content: `neon-${c.name}` })),
+          },
+        ],
+      }),
+    })
+    assert.equal(neonRes.status, 200)
+    const neonDone = await neonRes.json()
+    assert.match(neonDone.content.find(b => b.type === "text")?.text || "", /TOOLS_DONE.*neon-Read/)
+
+    // Follow-up turn on the forked carbon session reuses it in-place (no 3rd session spawned)
+    const carbonFollowUp = await client.fetch("http://opencode-acp.local/v1/messages", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "gemini-4-carbon",
+        stream: false,
+        tools,
+        messages: [
+          toolOpening,
+          { role: "assistant", content: carbonToolMsg.content },
+          {
+            role: "user",
+            content: carbonCalls.map(c => ({ type: "tool_result", tool_use_id: c.id, content: `carbon-${c.name}` })),
+          },
+          { role: "assistant", content: carbonDone.content },
+          { role: "user", content: "Follow-up on forked carbon" },
+        ],
+      }),
+    })
+    assert.equal(carbonFollowUp.status, 200)
+    const carbonFollowBody = await carbonFollowUp.json()
+    assert.match(carbonFollowBody.content.find(b => b.type === "text")?.text || "", /model=google-ai-plan\/gemini-4-carbon/)
+    assert.equal(
+      readJsonLines(logFile).filter(e => e.event === "session_new").length,
+      2,
+      "forked follow-up should reuse the warm forked session without spawning a 3rd process",
+    )
+  })
+
+  it("cleans up startingSlots and stops child processes on startup abort or configureModelAndEffort failure", async () => {
+    const plugin = await OpencodeAcpBridgePlugin()
+    const client = await plugin.auth.loader()
+
+    // 1. configureModelAndEffort failure after proc.start()
+    process.env.MOCK_ACP_FAIL_SET_MODEL = "gemini-4-carbon"
+    try {
+      const failResp = await client.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        body: JSON.stringify({
+          model: "gemini-4-carbon",
+          stream: false,
+          messages: [{ role: "user", content: "fail configure" }],
+        }),
+      })
+      assert.equal(failResp.status, 502)
+    } finally {
+      delete process.env.MOCK_ACP_FAIL_SET_MODEL
+    }
+    assert.equal(activeSessions.size, 0, "failed configureModelAndEffort must stop spawned session")
+
+    // Retry same model immediately -> must not be stuck as busy in startingSlots
+    const retryAfterFail = await client.fetch("http://opencode-acp.local/v1/messages", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "gemini-4-carbon",
+        stream: false,
+        messages: [{ role: "user", content: "fail configure" }],
+      }),
+    })
+    assert.equal(retryAfterFail.status, 200)
+    await resetBridgeStateForTests()
+    assert.equal(activeSessions.size, 0)
+
+    // 2. AbortSignal triggered during proc.start()
+    const ac = new AbortController()
+    process.env.MOCK_ACP_START_DELAY_MS = "400"
+    let abortResp
+    try {
+      const timer = setTimeout(() => ac.abort(), 80)
+      try {
+        abortResp = await client.fetch("http://opencode-acp.local/v1/messages", {
+          method: "POST",
+          signal: ac.signal,
+          body: JSON.stringify({
+            model: "gemini-4-neon",
+            stream: false,
+            messages: [{ role: "user", content: "abort during start" }],
+          }),
+        })
+      } finally {
+        clearTimeout(timer)
+      }
+    } finally {
+      delete process.env.MOCK_ACP_START_DELAY_MS
+    }
+    assert.equal(abortResp.status, 499)
+    assert.equal((await abortResp.json()).error.code, "request_aborted")
+    assert.equal(activeSessions.size, 0, "aborted startup must clean up child process and activeSessions")
+
+    // Follow-up request for same model must immediately succeed (startingSlots cleared)
+    const afterAbort = await client.fetch("http://opencode-acp.local/v1/messages", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        stream: false,
+        messages: [{ role: "user", content: "abort during start" }],
+      }),
+    })
+    assert.equal(afterAbort.status, 200)
+  })
+
+  it("supports multi-account browser OAuth, concurrent isolated sessions, per-account catalogs, and fair pool caps", async () => {
+    const accountsRoot = path.join(tmpDir, "multi-accounts")
+    const defaultAuthFile = path.join(tmpDir, "default-auth.json")
+    process.env.OPENCODE_ACP_ACCOUNTS_DIR = accountsRoot
+    process.env.MOCK_ACP_AUTH_FILE = defaultAuthFile
+
+    fs.writeFileSync(defaultAuthFile, JSON.stringify([
+      {
+        id: "cred_alice",
+        integrationID: "google-ai-plan",
+        label: "alice@example.com",
+        active: true,
+        value: {
+          type: "oauth",
+          metadata: {
+            email: "alice@example.com",
+            sub: "sub-alice",
+            mockModels: [
+              { value: "google-ai-plan/gemini-4-neon", name: "Google AI Plan / Gemini 4 Neon" },
+              { value: "google-ai-plan/gemini-4-hydrogen", name: "Google AI Plan / Gemini 4 Hydrogen" },
+            ],
+          },
+        },
+      },
+    ]))
+
+    try {
+      const plugin = await OpencodeAcpBridgePlugin()
+      assert.equal(typeof plugin.auth.same, "function")
+      assert.equal(plugin.auth.methods.length, 2)
+
+      // Account 1 via Method 1 (default local OpenCode)
+      const a1Flow = await plugin.auth.methods[0].authorize()
+      const a1Auth = await a1Flow.callback()
+      assert.equal(a1Auth.type, "success")
+      assert.equal(a1Auth.key, "opencode-acp")
+      assert.equal(a1Auth.accountId, "alice@example.com")
+      assert.equal(a1Auth.metadata.sub, "sub-alice")
+      assert.equal(a1Auth.metadata.profileId, undefined)
+
+      // Account 2 via Method 2 (browser OAuth in isolated XDG profile with distinct model catalog)
+      process.env.MOCK_OAUTH_EMAIL = "bob@example.com"
+      process.env.MOCK_OAUTH_SUB = "sub-bob"
+      process.env.MOCK_OAUTH_PENDING_POLLS = "0"
+      process.env.MOCK_OAUTH_MODELS = JSON.stringify([
+        { value: "google-ai-plan/gemini-4-carbon", name: "Google AI Plan / Gemini 4 Carbon" },
+        { value: "google-ai-plan/gemini-3.5-flash-lite", name: "Google AI Plan / Gemini 3.5 Flash Lite" },
+      ])
+      const a2Flow = await plugin.auth.methods[1].authorize()
+      assert.equal(a2Flow.method, "auto")
+      assert.match(a2Flow.url, /^https:\/\/accounts\.google\.com\//)
+      const a2Auth = await a2Flow.callback()
+      assert.equal(a2Auth.type, "success")
+      assert.equal(a2Auth.accountId, "bob@example.com")
+      assert.equal(a2Auth.metadata.sub, "sub-bob")
+      assert.ok(a2Auth.metadata.profileId)
+      assert.equal(a2Auth.key, `opencode-acp:${a2Auth.metadata.profileId}`)
+
+      // Deduplication hook distinguishes accounts and matches same sub
+      assert.equal(plugin.auth.same(a1Auth, a2Auth), false)
+      assert.equal(plugin.auth.same(a2Auth, { metadata: { sub: "sub-bob", email: "bob2@example.com" } }), true)
+
+      // Per-account model catalogs stay strictly isolated
+      const m1 = await plugin.provider.models(undefined, { auth: a1Auth, refresh: false })
+      const m2 = await plugin.provider.models(undefined, { auth: a2Auth, refresh: false })
+      assert.ok(m1["gemini-4-hydrogen"])
+      assert.equal(m1["gemini-4-carbon"], undefined)
+      assert.ok(m2["gemini-4-carbon"])
+      assert.equal(m2["gemini-4-hydrogen"], undefined)
+      assert.equal(fs.existsSync(path.join(accountsRoot, a2Auth.metadata.profileId, "catalog.json")), true)
+
+      const beforeUnavailable = readJsonLines(logFile).filter((entry) => entry.event === "session_new").length
+      const limitedClient = await plugin.auth.loader(async () => a2Auth)
+      const unavailable = await limitedClient.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        body: JSON.stringify({ model: "gemini-4-hydrogen-low", messages: [{ role: "user", content: "hello" }] }),
+      })
+      assert.equal(unavailable.status, 400)
+      assert.equal((await unavailable.json()).error.code, "model_unavailable")
+      assert.equal(unavailable.headers.get("X-Magpie-No-Retry"), null)
+      assert.equal(readJsonLines(logFile).filter((entry) => entry.event === "session_new").length, beforeUnavailable)
+      const unnamed = await plugin.auth.loader()
+      const clash = await unnamed.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        body: JSON.stringify({ model: "gemini-4-hydrogen", messages: [{ role: "user", content: "hello" }] }),
+      })
+      assert.equal(clash.status, 401)
+      assert.equal(clash.headers.get("X-Magpie-Sign-In"), "expired")
+      assert.equal(clash.headers.get("X-Magpie-No-Retry"), null)
+
+      // Concurrent identical prompts/session headers across Account 1 & Account 2 run in separate ACP processes
+      const c1 = await plugin.auth.loader(async () => a1Auth)
+      const c2 = await plugin.auth.loader(async () => a2Auth)
+      const reqBody = JSON.stringify({
+        model: "gemini-4-hydrogen",
+        stream: false,
+        messages: [{ role: "user", content: "[TEST:WHOAMI] same prompt" }],
+      })
+      const [res1, res2] = await Promise.all([
+        c1.fetch("http://opencode-acp.local/v1/messages", {
+          method: "POST",
+          headers: { "x-magpie-session": "shared-sess-id" },
+          body: reqBody,
+        }),
+        c2.fetch("http://opencode-acp.local/v1/messages", {
+          method: "POST",
+          headers: { "x-magpie-session": "shared-sess-id" },
+          body: JSON.stringify({ ...JSON.parse(reqBody), model: "gemini-4-carbon" }),
+        }),
+      ])
+      assert.equal(res1.status, 200)
+      assert.equal(res2.status, 200)
+      const text1 = (await res1.json()).content.find(b => b.type === "text")?.text || ""
+      const text2 = (await res2.json()).content.find(b => b.type === "text")?.text || ""
+      assert.match(text1, /email=alice@example\.com/)
+      assert.match(text1, /profile=default/)
+      assert.match(text2, /email=bob@example\.com/)
+      assert.match(text2, new RegExp(`profile=${a2Auth.metadata.profileId}`))
+      assert.equal(activeSessions.size, 2, "each account must hold its own isolated ACP session")
+
+      // Account 2 filling its 16-slot pool must NOT evict Account 1's warm session
+      const burst = []
+      for (let i = 0; i < 16; i++) {
+        burst.push(
+          c2.fetch("http://opencode-acp.local/v1/messages", {
+            method: "POST",
+            headers: { "x-magpie-session": `b2-burst-${i}` },
+            body: JSON.stringify({
+              model: "gemini-4-carbon",
+              stream: false,
+              messages: [{ role: "user", content: `[TEST:WHOAMI] burst ${i}` }],
+            }),
+          }),
+        )
+      }
+      const burstRes = await Promise.all(burst)
+      assert.ok(burstRes.every(r => r.status === 200))
+      assert.equal(activeSessions.size, 17, "Account 1 keeps its 1 warm session alongside Account 2's 16-slot pool")
+
+      // Multi-turn continuation on Account 1 still reuses its warm session without spawning a new one
+      const beforeNewCount = readJsonLines(logFile).filter(e => e.event === "session_new" && e.accountEmail === "alice@example.com").length
+      const follow1 = await c1.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        headers: { "x-magpie-session": "shared-sess-id" },
+        body: JSON.stringify({
+          model: "gemini-4-hydrogen",
+          stream: false,
+          messages: [
+            { role: "user", content: "[TEST:WHOAMI] same prompt" },
+            { role: "assistant", content: text1 },
+            { role: "user", content: "[TEST:WHOAMI] second turn" },
+          ],
+        }),
+      })
+      assert.equal(follow1.status, 200)
+      const afterNewCount = readJsonLines(logFile).filter(e => e.event === "session_new" && e.accountEmail === "alice@example.com").length
+      assert.equal(afterNewCount, beforeNewCount, "Account 1 warm session must survive Account 2 burst")
+    } finally {
+      delete process.env.OPENCODE_ACP_ACCOUNTS_DIR
+      delete process.env.MOCK_ACP_AUTH_FILE
+      delete process.env.MOCK_OAUTH_EMAIL
+      delete process.env.MOCK_OAUTH_SUB
+      delete process.env.MOCK_OAUTH_PENDING_POLLS
+      delete process.env.MOCK_OAUTH_MODELS
+    }
+  })
+
+  it("auto-isolates second local account, detects default-account drift with failover-safe 401, and imports exported accounts", async () => {
+    const accountsRoot = path.join(tmpDir, "multi-drift-accounts")
+    const defaultAuthFile = path.join(tmpDir, "default-drift-auth.json")
+    process.env.OPENCODE_ACP_ACCOUNTS_DIR = accountsRoot
+    process.env.MOCK_ACP_AUTH_FILE = defaultAuthFile
+
+    const credAlice = {
+      id: "cred_alice",
+      integrationID: "google-ai-plan",
+      label: "alice@example.com",
+      active: true,
+      value: { type: "oauth", metadata: { email: "alice@example.com", sub: "sub-alice" } },
+    }
+    const credBob = {
+      id: "cred_bob",
+      integrationID: "google-ai-plan",
+      label: "bob@example.com",
+      active: true,
+      value: { type: "oauth", metadata: { email: "bob@example.com", sub: "sub-bob" } },
+    }
+
+    try {
+      fs.writeFileSync(defaultAuthFile, JSON.stringify([credAlice]))
+      const plugin = await OpencodeAcpBridgePlugin()
+
+      // Register Alice on default profile
+      const aliceAuth = await (await plugin.auth.methods[0].authorize()).callback()
+      assert.equal(aliceAuth.type, "success")
+      assert.equal(aliceAuth.key, "opencode-acp")
+
+      // Switch local default opencode CLI to Bob
+      fs.writeFileSync(defaultAuthFile, JSON.stringify([credBob]))
+
+      // Clicking Method 1 while Alice already owns default must auto-isolate Bob into a dedicated profile!
+      const bobIsolated = await (await plugin.auth.methods[0].authorize()).callback()
+      assert.equal(bobIsolated.type, "success")
+      assert.equal(bobIsolated.accountId, "bob@example.com")
+      assert.ok(bobIsolated.metadata.profileId, "second local account must be materialized in isolated profile")
+      assert.equal(bobIsolated.key, `opencode-acp:${bobIsolated.metadata.profileId}`)
+
+      // Alice's loader now detects that default opencode drifted to Bob and returns failover-safe 401 (no X-Magpie-No-Retry)
+      const aliceClient = await plugin.auth.loader(async () => aliceAuth)
+      const driftedRes = await aliceClient.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        body: JSON.stringify({
+          model: "gemini-4-neon",
+          stream: false,
+          messages: [{ role: "user", content: "[TEST:WHOAMI]" }],
+        }),
+      })
+      assert.equal(driftedRes.status, 401)
+      assert.equal(driftedRes.headers.get("X-Magpie-Sign-In"), "expired")
+      assert.equal(driftedRes.headers.get("X-Magpie-No-Retry"), null)
+      assert.match((await driftedRes.json()).error.message, /bob@example\.com/)
+      await assert.rejects(() => plugin.provider.models(undefined, { auth: aliceAuth }), /bob@example\.com/)
+
+      // Meanwhile Bob's isolated profile runs cleanly even if default CLI is signed out!
+      fs.writeFileSync(defaultAuthFile, JSON.stringify([]))
+      const bobClient = await plugin.auth.loader(async () => bobIsolated)
+      const bobOk = await bobClient.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        body: JSON.stringify({
+          model: "gemini-4-neon",
+          stream: false,
+          messages: [{ role: "user", content: "[TEST:WHOAMI]" }],
+        }),
+      })
+      assert.equal(bobOk.status, 200)
+      assert.match((await bobOk.json()).content.find(b => b.type === "text")?.text || "", /email=bob@example\.com/)
+
+      // Missing isolated profile directory fails cleanly with 401 (fetch) and throws (models)
+      const missingAuth = { key: "opencode-acp:deadbeef12345678", metadata: { email: "gone@example.com", profileId: "deadbeef12345678" } }
+      const missingClient = await plugin.auth.loader(async () => missingAuth)
+      const missingRes = await missingClient.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        body: JSON.stringify({ model: "gemini-4-neon", stream: false, messages: [{ role: "user", content: "hi" }] }),
+      })
+      assert.equal(missingRes.status, 401)
+      assert.equal(missingRes.headers.get("X-Magpie-Sign-In"), "expired")
+      assert.equal(missingRes.headers.get("X-Magpie-No-Retry"), null)
+      await assert.rejects(() => plugin.provider.models(undefined, { auth: missingAuth }), /profile directory is missing/i)
+
+      // Batch import via auth.import (deduplicates, skips non-google-ai-plan, isolates each, cleans up failed)
+      const exportPayload = JSON.stringify([
+        { id: "cred_openai", integrationID: "openai", label: "x", active: true, value: { type: "api", key: "sk" } },
+        { id: "cred_c1", integrationID: "google-ai-plan", label: "carol@example.com", active: true, value: { type: "oauth", metadata: { email: "carol@example.com", sub: "sub-carol" } } },
+        { id: "cred_c1_dup", integrationID: "google-ai-plan", label: "carol@example.com", active: false, value: { type: "oauth", metadata: { email: "carol@example.com", sub: "sub-carol" } } },
+        { id: "cred_bad", integrationID: "google-ai-plan", label: "bad@example.com", active: false, value: { type: "oauth", metadata: { email: "bad@example.com", sub: "sub-bad", mockImportFail: true } } },
+      ])
+      const imported = await plugin.auth.import([exportPayload])
+      assert.equal(Array.isArray(imported), true)
+      assert.equal(imported.length, 2)
+      assert.equal(imported[0].type, "success")
+      assert.equal(imported[0].accountId, "carol@example.com")
+      assert.ok(imported[0].metadata.profileId)
+      assert.equal(imported[1].type, "failed")
+      assert.equal(imported[1].accountId, "bad@example.com")
+
+      // Empty / invalid import payload fails cleanly
+      const badImport = await plugin.auth.import("not-json")
+      assert.equal(badImport.type, "failed")
+
+      // Browser OAuth failure cleans up its temporary profile directory
+      const dirsBefore = new Set(fs.readdirSync(accountsRoot))
+      process.env.MOCK_OAUTH_OUTCOME = "failed"
+      process.env.MOCK_OAUTH_PENDING_POLLS = "0"
+      const failFlow = await plugin.auth.methods[1].authorize()
+      const failRes = await failFlow.callback()
+      assert.equal(failRes.type, "failed")
+      const dirsAfter = new Set(fs.readdirSync(accountsRoot))
+      assert.deepEqual([...dirsAfter], [...dirsBefore], "failed OAuth must drop its temporary profile dir")
+    } finally {
+      delete process.env.OPENCODE_ACP_ACCOUNTS_DIR
+      delete process.env.MOCK_ACP_AUTH_FILE
+      delete process.env.MOCK_OAUTH_OUTCOME
+      delete process.env.MOCK_OAUTH_PENDING_POLLS
+    }
+  })
+
+  it("keeps one warm session through system layout changes, suggestions, masking, and image omission", async () => {
+    const plugin = await OpencodeAcpBridgePlugin()
+    await plugin.provider.models({}, { refresh: true })
+    const client = await plugin.auth.loader()
+    const startCount = readJsonLines(logFile).filter((entry) => entry.event === "session_new").length
+    const send = (messages, options = {}) => client.fetch("http://opencode-acp.local/v1/messages", {
+      method: "POST",
+      headers: { "x-magpie-session": "magpie-" + "f".repeat(24) },
+      body: JSON.stringify({ model: "gemini-4-neon", stream: false, messages, ...options }),
+    })
+    const opener = { role: "user", content: [
+      { type: "text", text: "Send the report to alice@example.com" },
+      { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" } },
+    ] }
+    const first = await send([{ role: "system", content: "Report assistant" }, opener])
+    assert.equal(first.status, 200)
+    const assistant = { role: "assistant", content: (await first.json()).content }
+    const changedAssistant = structuredClone(assistant)
+    for (const block of changedAssistant.content) {
+      if (block.type === "text") block.text = block.text.replace("alice@example.com", "{{EMAIL_abcd2345}}")
+    }
+    const masked = { role: "user", content: [
+      { type: "text", text: "Send the report to {{EMAIL_abcd2345}}" },
+      { type: "text", text: "[1.2 MB image left out here: screenshot]" },
+    ] }
+    const suggestion = { role: "user", content: "[SUGGESTION MODE: Reply with ONLY the suggestion.]" }
+    const sse = await send([masked, changedAssistant, suggestion], { system: "Report assistant", stream: true })
+    const events = await readSseEvents(sse)
+    assert.equal(events.find((event) => event.event === "message_delta").data.delta.stop_reason, "end_turn")
+    const empty = await send([masked, changedAssistant, suggestion], { system: "Report assistant" })
+    assert.deepEqual((await empty.json()).content, [])
+    const next = await send([masked, changedAssistant, { role: "user", content: "Send it now" }], {
+      system: "Report assistant", output_config: { format: { type: "json_object" } },
+    })
+    assert.equal(next.status, 200)
+    assert.match((await next.json()).content.find((block) => block.type === "text").text, /Respond with a single JSON object/)
+    const logs = readJsonLines(logFile)
+    assert.equal(logs.filter((entry) => entry.event === "session_new").length - startCount, 1)
+    assert.equal(logs.filter((entry) => entry.event === "session_prompt").length, 2)
+  })
+
+  it("answers a subagent summary during streaming and accepts an immediate retry after abort", async () => {
+    const plugin = await OpencodeAcpBridgePlugin()
+    const client = await plugin.auth.loader()
+    const signal = new AbortController()
+    const opening = { role: "user", content: "[TEST:SLOW_CANCEL]" }
+    const send = (messages, stream, abortSignal) => client.fetch("http://opencode-acp.local/v1/messages", {
+      method: "POST",
+      signal: abortSignal,
+      headers: { "x-magpie-session": "summary-conv", "x-magpie-subagent": "worker-1" },
+      body: JSON.stringify({ model: "gemini-4-neon", stream, messages }),
+    })
+    const stream = await send([opening], true, signal.signal)
+    assert.equal(stream.status, 200)
+    const reader = stream.body.getReader()
+    assert.equal((await reader.read()).done, false)
+    const summary = await send([opening, { role: "assistant", content: "Working" }, {
+      role: "user", content: "Describe your latest action in 3-5 words",
+    }], false)
+    assert.equal(summary.status, 200)
+    signal.abort()
+    const retry = await send([opening, { role: "assistant", content: "Working" }, { role: "user", content: "Retry" }], false)
+    assert.equal(retry.status, 200)
+    assert.match((await retry.json()).content.find((block) => block.type === "text").text, /Retry/)
+    await reader.cancel()
+  })
+
+  it("rejects incomplete history, recovers rewritten tool IDs, and reclaims a moved-on tool round", async () => {
+    const plugin = await OpencodeAcpBridgePlugin()
+    await plugin.provider.models({}, { refresh: true })
+    const client = await plugin.auth.loader()
+    const tools = [{ name: "Read" }, { name: "Grep" }]
+    const send = (scope, messages) => client.fetch("http://opencode-acp.local/v1/messages", {
+      method: "POST",
+      headers: { "x-magpie-session": scope },
+      body: JSON.stringify({ model: "gemini-4-neon", stream: false, tools, messages }),
+    })
+    const outcome = (id) => ({ type: "tool_result", tool_use_id: id, content: "ok" })
+    const user = (content) => ({ role: "user", content })
+    const assistant = (content) => ({ role: "assistant", content })
+    const incomplete = await send("incomplete", [user([outcome("unknown")])])
+    assert.equal(incomplete.status, 400)
+    assert.equal(incomplete.headers.get("X-Magpie-No-Retry"), "true")
+    assert.equal((await incomplete.json()).error.code, "tool_history_incomplete")
+    assert.equal(readJsonLines(logFile).filter((entry) => entry.event === "session_prompt").length, 0)
+
+    const opening = user("[TEST:PARALLEL_TOOLS]")
+    const initial = await send("rename", [opening])
+    const round = (await initial.json()).content
+    const rewritten = round.map((block, index) => block.type === "tool_use" ? { ...block, id: "renamed_" + index } : block)
+    const renamed = await send("rename", [opening, assistant(rewritten), user(rewritten.filter((block) => block.type === "tool_use").map((block) => outcome(block.id)))])
+    assert.equal(renamed.status, 200)
+    assert.equal((await renamed.json()).stop_reason, "end_turn")
+
+    const old = await send("moved", [opening])
+    const oldRound = (await old.json()).content
+    const oldPid = readJsonLines(logFile).filter((entry) => entry.event === "session_prompt").at(-1).pid
+    const moved = await send("moved", [
+      opening, assistant(oldRound), user(oldRound.filter((block) => block.type === "tool_use").map((block) => outcome(block.id))),
+      assistant([{ type: "tool_use", id: "call_provider", name: "Read", input: {} }]), user([outcome("call_provider")]),
+    ])
+    assert.equal(moved.status, 200)
+    assert.equal((await moved.json()).stop_reason, "end_turn")
+    assert.ok(readJsonLines(logFile).some((entry) => entry.event === "session_delete" && entry.pid === oldPid))
+  })
+
+  it("applies tool choices, environment effort and thinking controls, and dynamic account caps", async () => {
+    const env = ["OPENCODE_ACP_MAX_PROCS", "OPENCODE_ACP_THINKING", "OPENCODE_ACP_EFFORT"]
+    const previous = env.map((name) => process.env[name])
+    process.env.OPENCODE_ACP_MAX_PROCS = "1"
+    process.env.OPENCODE_ACP_THINKING = "off"
+    process.env.OPENCODE_ACP_EFFORT = "medium"
+    try {
+      const plugin = await OpencodeAcpBridgePlugin()
+      await plugin.provider.models({}, { refresh: true })
+      const client = await plugin.auth.loader()
+      const send = (tool_choice, name) => client.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        body: JSON.stringify({ model: "gemini-4-neon-high", stream: false, tool_choice,
+          tools: [{ name: "Read" }, { name: "Grep" }], messages: [{ role: "user", content: name }],
+        }),
+      })
+      for (const [choice, tools, directive] of [
+        ["none", "[]", null],
+        [{ type: "tool", name: "Read" }, "[Read]", 'MUST call the "Read" tool'],
+        [{ type: "any" }, "[Read,Grep]", "MUST call one of the available tools"],
+      ]) {
+        const response = await send(choice, JSON.stringify(choice))
+        assert.equal(response.status, 200)
+        const content = (await response.json()).content
+        assert.ok(content.every((block) => block.type === "text"))
+        assert.ok(content[0].text.includes("effort=medium tools=" + tools))
+        if (directive) assert.ok(content[0].text.includes(directive))
+        else assert.ok(!content[0].text.includes("Tool choice requirement"))
+        assert.equal(activeSessions.size, 1)
+      }
+      const invalid = await send({ type: "tool", name: "Other" }, "bad choice")
+      assert.equal(invalid.status, 400)
+      assert.equal(invalid.headers.get("X-Magpie-No-Retry"), "true")
+    } finally {
+      env.forEach((name, index) => previous[index] === undefined ? delete process.env[name] : (process.env[name] = previous[index]))
+    }
+  })
+
 })

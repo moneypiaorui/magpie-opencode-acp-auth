@@ -1,4 +1,4 @@
-import { describe, it } from "node:test"
+import { after, before, describe, it } from "node:test"
 import { spawn } from "node:child_process"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -9,6 +9,8 @@ import {
   catalogCachePath,
   cleanModelName,
   createIsolatedWorkspace,
+  deleteOrphanSession,
+  deleteSessionCli,
   FALLBACK_MODELS,
   findOpencodeCli,
   formatRpcError,
@@ -29,6 +31,18 @@ import * as opencodeV1 from "../opencode.mjs"
 import { MOCK_ACP_PATH, withEnv, withTempDir } from "./helpers/test-utils.mjs"
 
 describe("lib/opencode-cli.mjs & opencode.mjs", () => {
+  const previousStateDir = process.env.OPENCODE_ACP_STATE_DIR
+  let stateDir
+  before(() => {
+    stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-catalog-state-"))
+    process.env.OPENCODE_ACP_STATE_DIR = stateDir
+  })
+  after(async () => {
+    if (previousStateDir === undefined) delete process.env.OPENCODE_ACP_STATE_DIR
+    else process.env.OPENCODE_ACP_STATE_DIR = previousStateDir
+    await removeDirSafe(stateDir)
+  })
+
   it("strips ANSI codes, cleans model names, and formats JSON-RPC errors across all payload shapes", () => {
     assert.equal(stripAnsi("\x1b[32mGoogle AI Plan\x1b[0m"), "Google AI Plan")
     assert.equal(stripAnsi(null), "")
@@ -305,5 +319,24 @@ describe("lib/opencode-cli.mjs & opencode.mjs", () => {
     const exit2 = new Promise(resolve => sleeper2.once("close", resolve))
     killProcessTreeSync(sleeper2.pid)
     await exit2
+  })
+
+  it("treats already-deleted sessions and removed profile dirs as pruned during orphan cleanup", async () => {
+    assert.equal(await deleteSessionCli(MOCK_ACP_PATH, ""), false)
+    assert.equal(await deleteSessionCli(MOCK_ACP_PATH, "--bad-flag"), false)
+    assert.equal(await deleteSessionCli(MOCK_ACP_PATH, "ses_ok"), true)
+    assert.equal(await deleteSessionCli(MOCK_ACP_PATH, "ses_not_found"), true)
+    assert.equal(await deleteSessionCli(MOCK_ACP_PATH, "ses_delete_fail"), false)
+
+    await withTempDir("oc-orphan-del-", async dir => {
+      const missingProfile = path.join(dir, "gone-profile")
+      assert.equal(await deleteOrphanSession(MOCK_ACP_PATH, { sessionId: "ses_delete_fail", accountDir: missingProfile }), true)
+      assert.equal(fs.existsSync(missingProfile), false)
+
+      const existingProfile = path.join(dir, "live-profile")
+      fs.mkdirSync(existingProfile, { recursive: true })
+      assert.equal(await deleteOrphanSession(MOCK_ACP_PATH, { sessionId: "ses_not_found", accountDir: existingProfile }), true)
+      assert.equal(await deleteOrphanSession(MOCK_ACP_PATH, { sessionId: "ses_delete_fail", accountDir: existingProfile }), false)
+    })
   })
 })
