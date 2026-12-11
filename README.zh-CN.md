@@ -63,11 +63,11 @@ magpie plugin on "$env:USERPROFILE\.config\magpie\local-plugins\opencode-acp-aut
 
 在 Magpie 供应商面板点击「添加另一个密钥」或执行 `magpie plugin login opencode-acp` 时，支持三种多账号接入方式：
 
-1. **使用本地 OpenCode Google AI 订阅**：绑定当前本机已登录的 `opencode` CLI 账号；若 Magpie 中已存在另一个默认本机账号，插件会自动把当前 `google-ai-plan` 凭据导出到独立隔离的 XDG 目录，避免相互覆盖。
-2. **浏览器登录添加 Google AI 订阅账号**：在全新的隔离 XDG 目录（`~/.local/state/magpie-opencode-acp/accounts/<profileId>`）中启动临时 `opencode serve` 发起浏览器 Google OAuth；登录失败、取消或放弃时会自动清理临时目录。
-3. **批量 JSON 导入**：在 Magpie 导入入口粘贴或选择 `opencode auth export google-ai-plan`（或 `opencode auth export`）导出的 JSON，插件会自动筛选 `google-ai-plan` 凭据、去重并逐一导入独立隔离目录。
+1. **使用 Google 登录（优先复用本地 OpenCode）**：优先绑定当前本机已登录的 `opencode` CLI 账号，并自动维护一份隔离备份（`kept*`），即使后续在终端切换或退出本机 CLI 账号也不会影响 Magpie 正常调用。若本机 CLI 尚未登录，会直接拉起浏览器 Google OAuth 完成登录，无需先手动执行 `opencode auth login`。若 Magpie 中已存在另一个默认本机账号，会自动把当前 `google-ai-plan` 凭据导出到独立隔离的 XDG 目录（同一账号重复隔离时原地复用已有目录），避免相互覆盖。
+2. **浏览器登录添加 Google AI 订阅账号**：在全新的隔离 XDG 目录（`~/.local/state/magpie-opencode-acp/accounts/<profileId>`）中启动临时 `opencode serve` 发起浏览器 Google OAuth，自动为 Google 授权链接追加 `prompt=select_account` 方便直接切换账号，并在同一账号重新登录成功后自动清理被替换的旧隔离目录。
+3. **批量 JSON 导入**：在 Magpie 导入入口粘贴或选择 `opencode auth export google-ai-plan`（或 `opencode auth export`）导出的 JSON，插件会自动筛选 `google-ai-plan` 凭据、去重并逐一导入独立隔离目录；重复导入同一账号时自动原地复用原目录更新凭据。
 
-各账号在运行时完全隔离 XDG 目录、模型目录缓存以及 16 槽热会话池（全局最多 64 槽）。当某一账号返回 `401`（含本机 CLI 切号漂移检测）、`403` 或 `429`（带 `Retry-After`）时，Magpie 可平滑故障转移至其他可用账号。
+全部登录与导入流程均全链路透传 Magpie 的取消信号（`AbortSignal`），中途取消会立即终止临时 `opencode serve` / CLI 子进程并清理未完成的隔离目录。各账号在运行时完全隔离 XDG 目录、模型目录缓存以及 16 槽热会话池（全局最多 64 槽）。当某一账号返回 `401`（含无可用备份时的本机 CLI 切号漂移检测）、`403` 或 `429`（带 `Retry-After`）时，Magpie 可平滑故障转移至其他可用账号。
 
 ## 环境变量
 

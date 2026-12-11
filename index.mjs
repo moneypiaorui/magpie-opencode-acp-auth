@@ -7,9 +7,13 @@ import {
   credentialIdOfAuth,
   currentAccount,
   isExistingProfileDir,
+  isKeptProfileId,
   dropProfile,
   emailOfAuth,
+  ensureProfileDir,
+  findMatchingProfiles,
   inAccount,
+  keptProfileIdFor,
   newProfile,
   parseExportedCredentials,
   profileDirOf,
@@ -17,6 +21,7 @@ import {
   sameAccount,
   startOAuthLogin,
   subOfAuth,
+  writeProfileMeta,
 } from "./lib/accounts.mjs"
 import {
   blockToAcpParts,
@@ -124,12 +129,12 @@ async function accountOfAuth(getAuth) {
   }
 }
 
-async function resolveProfileAccountInfo(cliPath, { standalone = Boolean(currentAccount()?.dir) } = {}) {
-  const authInfo = await probeAuth(cliPath, { standalone })
+async function resolveProfileAccountInfo(cliPath, { standalone = Boolean(currentAccount()?.dir), signal } = {}) {
+  const authInfo = await probeAuth(cliPath, { standalone, signal })
   let activeCred = null
   let exportedCreds = []
-  if (authInfo.signedIn) {
-    const exp = await exportGoogleCredentials(cliPath, { standalone })
+  if (authInfo.signedIn && !signal?.aborted) {
+    const exp = await exportGoogleCredentials(cliPath, { standalone, signal })
     if (exp.ok && exp.credentials.length > 0) {
       exportedCreds = exp.credentials
       activeCred = exp.credentials.find(c => c.active) || exp.credentials[0] || null
@@ -231,6 +236,94 @@ async function verifyDefaultAccountMatch(cliPath, account) {
     }
   }
   return { ok: true }
+}
+
+function findKeptBackupAccount(account) {
+  if (!account || account.profileId) return null
+  const candidates = [account.sub, account.email?.toLowerCase(), account.credentialId].filter(Boolean)
+  for (const key of candidates) {
+    const id = keptProfileIdFor(key)
+    const dir = id ? profileDirOf(id) : null
+    if (dir && isExistingProfileDir(dir)) {
+      return { ...account, profileId: id, dir, missingProfile: false, keptFallback: true }
+    }
+  }
+  const matched = findMatchingProfiles(account, { includeKept: true }).find(p => isKeptProfileId(p.id))
+  if (matched && isExistingProfileDir(matched.dir)) {
+    return { ...account, profileId: matched.id, dir: matched.dir, missingProfile: false, keptFallback: true }
+  }
+  return null
+}
+
+async function keepDefaultAccountBackup(cliPath, info, { signal } = {}) {
+  if (!cliPath || !info?.activeCred?.raw || signal?.aborted) return null
+  const primaryKey = info.sub || info.email?.toLowerCase() || info.credentialId || ""
+  const keptId = keptProfileIdFor(primaryKey)
+  if (!keptId) return null
+  const existingDir = profileDirOf(keptId)
+  const existedBefore = Boolean(existingDir && isExistingProfileDir(existingDir))
+  let profile = null
+  try {
+    profile = ensureProfileDir(keptId)
+    const keptAccount = {
+      profileId: profile.id,
+      dir: profile.dir,
+      email: info.email || "",
+      sub: info.sub || "",
+      credentialId: info.credentialId || "",
+    }
+    const res = await inAccount(keptAccount, () =>
+      importCredentials(cliPath, [info.activeCred.raw], { standalone: true, signal }),
+    )
+    if (!res.ok) {
+      if (!existedBefore) dropProfile(profile.dir)
+      return null
+    }
+    writeProfileMeta(profile.dir, {
+      email: info.email || "",
+      sub: info.sub || "",
+      credentialId: info.credentialId || "",
+    })
+    if (existedBefore) closeAccountSessions(`profile:${profile.id}`)
+    return profile
+  } catch {
+    if (profile && !existedBefore) dropProfile(profile.dir)
+    return null
+  }
+}
+
+async function resolveEffectiveAccount(cliPath, account) {
+  if (account.missingProfile || (account.profileId && (!account.dir || !isExistingProfileDir(account.dir)))) {
+    return {
+      ok: false,
+      error: "opencode-acp: isolated OpenCode account profile is missing; sign in again in Magpie.",
+    }
+  }
+  if (account.profileId) return { ok: true, account }
+  const match = await verifyDefaultAccountMatch(cliPath, account)
+  if (match.ok) return { ok: true, account }
+  const kept = findKeptBackupAccount(account)
+  if (kept) return { ok: true, account: kept }
+  return { ok: false, error: match.error }
+}
+
+function closeAccountSessions(accountKey) {
+  for (const [slotKey, proc] of [...sessionPool]) {
+    if ((proc.accountKey || "default") === accountKey) {
+      sessionPool.delete(slotKey)
+      stopSessionInBackground(proc)
+    }
+  }
+}
+
+function retireSupersededProfiles(identity, keepProfileId) {
+  const superseded = findMatchingProfiles(identity, { excludeProfileId: keepProfileId, includeKept: false })
+  for (const old of superseded) {
+    const oldAccountKey = `profile:${old.id}`
+    closeAccountSessions(oldAccountKey)
+    catalogStates.delete(oldAccountKey)
+    dropProfile(old.dir)
+  }
 }
 
 function requestHeader(fetchInput, init, name) {
@@ -606,7 +699,10 @@ function buildAuthSuccess(info, profileId = "") {
   }
 }
 
-async function importExportedAccounts(texts) {
+async function importExportedAccounts(texts, { signal } = {}) {
+  if (signal?.aborted) {
+    return { type: "failed", error: "Import cancelled." }
+  }
   const rawTexts = Array.isArray(texts) ? texts : [texts]
   const creds = []
   const seen = new Set()
@@ -634,9 +730,19 @@ async function importExportedAccounts(texts) {
 
   const results = []
   for (const cred of creds) {
+    if (signal?.aborted) {
+      return { type: "failed", error: "Import cancelled." }
+    }
     let profile = null
+    let reusedExisting = false
     try {
-      profile = newProfile()
+      const existing = findMatchingProfiles({ email: cred.email, sub: cred.sub, credentialId: cred.id })[0]
+      if (existing) {
+        profile = ensureProfileDir(existing.id)
+        reusedExisting = true
+      } else {
+        profile = newProfile()
+      }
       const account = {
         profileId: profile.id,
         dir: profile.dir,
@@ -645,19 +751,27 @@ async function importExportedAccounts(texts) {
         credentialId: cred.id,
       }
       const res = await inAccount(account, async () => {
-        const imported = await importCredentials(cliPath, [cred.raw], { standalone: true })
+        const imported = await importCredentials(cliPath, [cred.raw], { standalone: true, signal })
         if (!imported.ok) {
           return {
             type: "failed",
-            error: `Failed to import ${cred.email || cred.label || "account"}: ${imported.error}`,
+            error: signal?.aborted
+              ? "Import cancelled."
+              : `Failed to import ${cred.email || cred.label || "account"}: ${imported.error}`,
             ...(cred.email ? { accountId: cred.email } : {}),
           }
         }
-        const info = await resolveProfileAccountInfo(cliPath, { standalone: true })
+        if (signal?.aborted) {
+          return { type: "failed", error: "Import cancelled." }
+        }
+        const info = await resolveProfileAccountInfo(cliPath, { standalone: true, signal })
         let models = []
         try {
-          models = await probeAcpCatalog(cliPath)
+          models = await probeAcpCatalog(cliPath, { signal })
         } catch {}
+        if (signal?.aborted) {
+          return { type: "failed", error: "Import cancelled." }
+        }
         if (!info.signedIn && models.length === 0) {
           return {
             type: "failed",
@@ -670,6 +784,9 @@ async function importExportedAccounts(texts) {
           sub: info.sub || cred.sub,
           credentialId: info.credentialId || cred.id,
         }
+        writeProfileMeta(profile.dir, mergedInfo)
+        retireSupersededProfiles(mergedInfo, profile.id)
+        if (reusedExisting) closeAccountSessions(accountKeyOf(account))
         if (models.length > 0) {
           const state = getCatalogState(accountKeyOf(account))
           state.cachedCatalog = { models, isFallback: false, fetchedAt: Date.now() }
@@ -678,10 +795,12 @@ async function importExportedAccounts(texts) {
         }
         return buildAuthSuccess(mergedInfo, profile.id)
       })
-      if (res.type !== "success") dropProfile(profile.dir)
+      if (res.type !== "success" && !reusedExisting) dropProfile(profile.dir)
+      if (signal?.aborted) return { type: "failed", error: "Import cancelled." }
       results.push(res)
     } catch (err) {
-      if (profile) dropProfile(profile.dir)
+      if (profile && !reusedExisting) dropProfile(profile.dir)
+      if (signal?.aborted) return { type: "failed", error: "Import cancelled." }
       results.push({
         type: "failed",
         error: err?.message || `Failed to import ${cred.email || cred.label || "account"}`,
@@ -692,6 +811,109 @@ async function importExportedAccounts(texts) {
   return results
 }
 
+function failAutoLogin(error) {
+  return {
+    url: "",
+    instructions: error,
+    method: "auto",
+    callback: async () => ({
+      type: "failed",
+      error,
+    }),
+  }
+}
+
+async function startBrowserOAuthFlow(cliPath, { isolate = true, selectAccount = true, signal = null } = {}) {
+  if (signal?.aborted) {
+    return failAutoLogin("Sign-in cancelled.")
+  }
+  let profile = null
+  if (isolate) {
+    try {
+      profile = newProfile()
+    } catch (err) {
+      return failAutoLogin(`Could not create isolated profile folder: ${err.message}`)
+    }
+  }
+
+  const login = await startOAuthLogin(cliPath, profile?.dir ?? null, {
+    spawnOpencode,
+    killProcessTree,
+    selectAccount,
+    signal,
+    onAbandon: profile ? () => dropProfile(profile.dir) : null,
+  })
+  if (login.error) {
+    if (profile) dropProfile(profile.dir)
+    return failAutoLogin(login.error)
+  }
+
+  return {
+    url: login.url,
+    instructions: login.instructions,
+    method: login.mode,
+    callback: async (code, opts = {}) => {
+      const cbSignal = opts?.signal
+      const done = await login.finish(code, { signal: cbSignal })
+      if (!done.ok) {
+        if (profile) dropProfile(profile.dir)
+        return { type: "failed", error: done.error || "Google sign-in failed." }
+      }
+      const account = profile
+        ? {
+            profileId: profile.id,
+            dir: profile.dir,
+            email: "",
+            sub: "",
+            credentialId: "",
+          }
+        : null
+      return inAccount(account, async () => {
+        if (!profile) invalidateDefaultAuthCache()
+        const info = await resolveProfileAccountInfo(cliPath, { standalone: Boolean(profile), signal: cbSignal })
+        let models = []
+        try {
+          models = await probeAcpCatalog(cliPath, { signal: cbSignal })
+        } catch {}
+        if (cbSignal?.aborted) {
+          if (profile) dropProfile(profile.dir)
+          return { type: "failed", error: "Sign-in cancelled." }
+        }
+        if (!info.signedIn && models.length === 0) {
+          if (profile) dropProfile(profile.dir)
+          return {
+            type: "failed",
+            error: info.error || "Google sign-in completed, but no Google AI plan credentials were saved.",
+          }
+        }
+        if (profile) {
+          writeProfileMeta(profile.dir, info)
+          retireSupersededProfiles(info, profile.id)
+          if (models.length > 0) {
+            const state = getCatalogState(accountKeyOf(account))
+            state.cachedCatalog = { models, isFallback: false, fetchedAt: Date.now() }
+            state.lastCatalogError = ""
+            writeCachedCatalog(models, info.email, profile.dir)
+          }
+          return buildAuthSuccess(info, profile.id)
+        }
+        await keepDefaultAccountBackup(cliPath, info, { signal: cbSignal })
+        if (cbSignal?.aborted) {
+          return { type: "failed", error: "Sign-in cancelled." }
+        }
+        defaultAccountSeen.add(identityKeyOf(info.email, info.sub, info.credentialId))
+        if (models.length > 0) {
+          const state = getCatalogState("default")
+          state.cachedCatalog = { models, isFallback: false, fetchedAt: Date.now() }
+          state.lastCatalogError = ""
+          writeCachedCatalog(models, info.email, null)
+        }
+        return buildAuthSuccess(info, "")
+      })
+    },
+  }
+}
+
 export async function OpencodeAcpBridgePlugin() {
   return {
     auth: {
@@ -699,7 +921,7 @@ export async function OpencodeAcpBridgePlugin() {
       same: sameAccount,
       importFrom: IMPORT_FROM_EN,
       importFroms: IMPORT_FROM_LOCALES,
-      import: texts => importExportedAccounts(texts),
+      import: (texts, opts = {}) => importExportedAccounts(texts, { signal: opts?.signal }),
       cli: {
         name: "opencode",
         installed: () => !!findOpencodeCli(),
@@ -707,52 +929,67 @@ export async function OpencodeAcpBridgePlugin() {
       methods: [
         {
           type: "oauth",
-          label: "Use local OpenCode Google AI plan",
+          label: "Sign in with Google (use local OpenCode or browser)",
           labels: {
-            zh: "使用本地 OpenCode Google AI 订阅",
-            "zh-TW": "使用本機 OpenCode Google AI 訂閱",
-            ja: "ローカル OpenCode Google AI プランを使用",
+            zh: "使用 Google 登录（优先复用本地 OpenCode）",
+            "zh-TW": "使用 Google 登入（優先沿用本機 OpenCode）",
+            ja: "Google でサインイン（ローカル OpenCode を優先）",
           },
-          authorize: async () => {
-            const failAuto = error => ({
-              url: "",
-              instructions: error,
-              method: "auto",
-              callback: async () => ({
-                type: "failed",
-                error,
-              }),
-            })
+          authorize: async (_inputs, opts = {}) => {
+            const signal = opts?.signal
+            if (signal?.aborted) {
+              return failAutoLogin("Sign-in cancelled.")
+            }
 
             const cliPath = findOpencodeCli()
             if (!cliPath) {
-              return failAuto("opencode CLI not found. Install OpenCode first and run `opencode auth login`.")
+              return failAutoLogin("opencode CLI not found. Install OpenCode first.")
             }
             return inAccount(null, async () => {
               invalidateDefaultAuthCache()
-              const info = await resolveProfileAccountInfo(cliPath, { standalone: false })
+              const info = await resolveProfileAccountInfo(cliPath, { standalone: false, signal })
+              if (signal?.aborted) {
+                return failAutoLogin("Sign-in cancelled.")
+              }
               let models = []
-              try {
-                models = await probeAcpCatalog(cliPath)
-              } catch {}
+              if (info.signedIn || !info.error) {
+                try {
+                  models = await probeAcpCatalog(cliPath, { signal })
+                } catch {}
+              }
+              if (signal?.aborted) {
+                return failAutoLogin("Sign-in cancelled.")
+              }
 
               if (!info.signedIn && models.length === 0) {
-                return failAuto(
-                  info.error
-                    ? `OpenCode is not signed in (${info.error}). Run \`opencode auth login\` first, or choose "Add another Google AI plan account (browser)".`
-                    : "OpenCode is not signed in to Google AI plan. Run `opencode auth login` in your terminal first, or choose \"Add another Google AI plan account (browser)\".",
-                )
+                if (info.error) {
+                  return failAutoLogin(
+                    `OpenCode is not signed in (${info.error}). Run \`opencode auth login\` first, or choose "Add another Google AI plan account (browser)".`,
+                  )
+                }
+                return startBrowserOAuthFlow(cliPath, {
+                  isolate: defaultAccountSeen.size > 0,
+                  selectAccount: true,
+                  signal,
+                })
               }
 
               if (hasOtherDefaultAccount(info.email, info.sub, info.credentialId)) {
                 if (!info.activeCred) {
-                  return failAuto(
+                  return failAutoLogin(
                     `Another account already uses the default local OpenCode sign-in. Add ${info.email || "this account"} with "Add another Google AI plan account (browser)" so each account stays isolated.`,
                   )
                 }
                 let profile = null
+                let reusedExisting = false
                 try {
-                  profile = newProfile()
+                  const existing = findMatchingProfiles(info)[0]
+                  if (existing) {
+                    profile = ensureProfileDir(existing.id)
+                    reusedExisting = true
+                  } else {
+                    profile = newProfile()
+                  }
                   const isolatedAccount = {
                     profileId: profile.id,
                     dir: profile.dir,
@@ -761,12 +998,23 @@ export async function OpencodeAcpBridgePlugin() {
                     credentialId: info.credentialId,
                   }
                   const imported = await inAccount(isolatedAccount, () =>
-                    importCredentials(cliPath, [info.activeCred.raw], { standalone: true }),
+                    importCredentials(cliPath, [info.activeCred.raw], { standalone: true, signal }),
                   )
                   if (!imported.ok) {
-                    dropProfile(profile.dir)
-                    return failAuto(`Could not isolate local OpenCode account (${imported.error}). Use "Add another Google AI plan account (browser)" instead.`)
+                    if (!reusedExisting) dropProfile(profile.dir)
+                    return failAutoLogin(
+                      signal?.aborted
+                        ? "Sign-in cancelled."
+                        : `Could not isolate local OpenCode account (${imported.error}). Use "Add another Google AI plan account (browser)" instead.`,
+                    )
                   }
+                  if (signal?.aborted) {
+                    if (!reusedExisting) dropProfile(profile.dir)
+                    return failAutoLogin("Sign-in cancelled.")
+                  }
+                  writeProfileMeta(profile.dir, info)
+                  retireSupersededProfiles(info, profile.id)
+                  if (reusedExisting) closeAccountSessions(accountKeyOf(isolatedAccount))
                   if (models.length > 0) {
                     const state = getCatalogState(accountKeyOf(isolatedAccount))
                     state.cachedCatalog = { models, isFallback: false, fetchedAt: Date.now() }
@@ -780,11 +1028,15 @@ export async function OpencodeAcpBridgePlugin() {
                     callback: async () => buildAuthSuccess(info, profile.id),
                   }
                 } catch (err) {
-                  if (profile) dropProfile(profile.dir)
-                  return failAuto(`Could not isolate local OpenCode account: ${err.message}`)
+                  if (profile && !reusedExisting) dropProfile(profile.dir)
+                  return failAutoLogin(`Could not isolate local OpenCode account: ${err.message}`)
                 }
               }
 
+              await keepDefaultAccountBackup(cliPath, info, { signal })
+              if (signal?.aborted) {
+                return failAutoLogin("Sign-in cancelled.")
+              }
               defaultAccountSeen.add(identityKeyOf(info.email, info.sub, info.credentialId))
               if (models.length > 0) {
                 const state = getCatalogState("default")
@@ -810,90 +1062,25 @@ export async function OpencodeAcpBridgePlugin() {
             "zh-TW": "瀏覽器登入新增 Google AI 訂閱帳號",
             ja: "ブラウザで別の Google AI プランアカウントを追加",
           },
-          authorize: async () => {
-            const failAuto = error => ({
-              url: "",
-              instructions: error,
-              method: "auto",
-              callback: async () => ({
-                type: "failed",
-                error,
-              }),
-            })
-
+          authorize: async (_inputs, opts = {}) => {
             const cliPath = findOpencodeCli()
             if (!cliPath) {
-              return failAuto("opencode CLI not found. Install OpenCode first.")
+              return failAutoLogin("opencode CLI not found. Install OpenCode first.")
             }
-
-            let profile = null
-            try {
-              profile = newProfile()
-            } catch (err) {
-              return failAuto(`Could not create isolated profile folder: ${err.message}`)
-            }
-
-            const login = await startOAuthLogin(cliPath, profile.dir, {
-              spawnOpencode,
-              killProcessTree,
-              onAbandon: () => dropProfile(profile.dir),
+            return startBrowserOAuthFlow(cliPath, {
+              isolate: true,
+              selectAccount: true,
+              signal: opts?.signal,
             })
-            if (login.error) {
-              dropProfile(profile.dir)
-              return failAuto(login.error)
-            }
-
-            return {
-              url: login.url,
-              instructions: login.instructions,
-              method: login.mode,
-              callback: async (code, opts = {}) => {
-                const done = await login.finish(code, { signal: opts?.signal })
-                if (!done.ok) {
-                  dropProfile(profile.dir)
-                  return { type: "failed", error: done.error || "Google sign-in failed." }
-                }
-                const account = {
-                  profileId: profile.id,
-                  dir: profile.dir,
-                  email: "",
-                  sub: "",
-                  credentialId: "",
-                }
-                return inAccount(account, async () => {
-                  const info = await resolveProfileAccountInfo(cliPath, { standalone: true })
-                  let models = []
-                  try {
-                    models = await probeAcpCatalog(cliPath)
-                  } catch {}
-                  if (!info.signedIn && models.length === 0) {
-                    dropProfile(profile.dir)
-                    return {
-                      type: "failed",
-                      error: info.error || "Google sign-in completed, but no Google AI plan credentials were saved.",
-                    }
-                  }
-                  if (models.length > 0) {
-                    const state = getCatalogState(accountKeyOf(account))
-                    state.cachedCatalog = { models, isFallback: false, fetchedAt: Date.now() }
-                    state.lastCatalogError = ""
-                    writeCachedCatalog(models, info.email, profile.dir)
-                  }
-                  return buildAuthSuccess(info, profile.id)
-                })
-              },
-            }
           },
         },
       ],
       loader: async getAuth => {
-        const account = await accountOfAuth(getAuth)
-        const accountKey = accountKeyOf(account)
+        const savedAccount = await accountOfAuth(getAuth)
         return {
           baseURL: "opencode-acp://local",
-          apiKey: account.profileId ? `opencode-acp:${account.profileId}` : "opencode-acp",
+          apiKey: savedAccount.profileId ? `opencode-acp:${savedAccount.profileId}` : "opencode-acp",
           fetch: async (fetchInput, init = {}) => {
-           return inAccount(account, async () => {
             const requestUrl = typeof fetchInput === "string"
               ? fetchInput
               : fetchInput instanceof URL
@@ -920,22 +1107,15 @@ export async function OpencodeAcpBridgePlugin() {
             if (!cliPath) {
               return jsonError(503, "opencode CLI not found on this machine", "cli_not_found")
             }
-            if (account.missingProfile || (account.profileId && (!account.dir || !isExistingProfileDir(account.dir)))) {
-              return jsonError(
-                401,
-                "opencode-acp: isolated OpenCode account profile is missing; sign in again in Magpie.",
-                "auth_expired",
-                { headers: { "X-Magpie-Sign-In": "expired" } },
-              )
+            const resolved = await resolveEffectiveAccount(cliPath, savedAccount)
+            if (!resolved.ok) {
+              return jsonError(401, resolved.error, "auth_expired", {
+                headers: { "X-Magpie-Sign-In": "expired" },
+              })
             }
-            if (!account.profileId) {
-              const match = await verifyDefaultAccountMatch(cliPath, account)
-              if (!match.ok) {
-                return jsonError(401, match.error, "auth_expired", {
-                  headers: { "X-Magpie-Sign-In": "expired" },
-                })
-              }
-            }
+            const account = resolved.account
+            const accountKey = accountKeyOf(account)
+           return inAccount(account, async () => {
 
             let body
             try {
@@ -1237,7 +1417,7 @@ export async function OpencodeAcpBridgePlugin() {
                 if (step.proc?.dead && sessionPool.get(step.slotKey) === step.proc) {
                   sessionPool.delete(step.slotKey)
                 }
-                if (ready.error?.statusCode === 401 && !account.profileId) {
+                if (ready.error?.statusCode === 401 && !savedAccount.profileId) {
                   invalidateDefaultAuthCache()
                 }
                 throw ready.error
@@ -1245,7 +1425,7 @@ export async function OpencodeAcpBridgePlugin() {
 
               return streamResponse(step.sse, body, effectiveModelId)
             } catch (error) {
-              if (error?.statusCode === 401 && !account.profileId) {
+              if (error?.statusCode === 401 && !savedAccount.profileId) {
                 invalidateDefaultAuthCache()
               }
               return jsonError(error.statusCode ?? 502, error.message, error.code, {
@@ -1277,15 +1457,18 @@ export async function OpencodeAcpBridgePlugin() {
         return active.length === 1 ? active[0] : Promise.allSettled(active)
       },
       models: async (_given, ctx) => {
-        const account = await accountOfAuth(ctx?.auth)
-        if (account.missingProfile || (account.profileId && (!account.dir || !isExistingProfileDir(account.dir)))) {
+        const savedAccount = await accountOfAuth(ctx?.auth)
+        if (savedAccount.missingProfile || (savedAccount.profileId && (!savedAccount.dir || !isExistingProfileDir(savedAccount.dir)))) {
           throw new Error("Isolated OpenCode account profile directory is missing; sign in again in Magpie.")
         }
         const cliPath = findOpencodeCli()
-        if (cliPath && !account.profileId && ctx?.auth) {
-          const match = await verifyDefaultAccountMatch(cliPath, account)
-          if (!match.ok) throw new Error(match.error)
+        let account = savedAccount
+        if (cliPath && !savedAccount.profileId && ctx?.auth) {
+          const resolved = await resolveEffectiveAccount(cliPath, savedAccount)
+          if (!resolved.ok) throw new Error(resolved.error)
+          account = resolved.account
         }
+        return inAccount(account, async () => {
         const state = getCatalogState(accountKeyOf(account))
         const catalog = await loadModelCatalog(cliPath, { refresh: ctx?.refresh === true, account })
         const out = {}
@@ -1316,6 +1499,7 @@ export async function OpencodeAcpBridgePlugin() {
           }
         }
         return out
+        })
       },
     },
   }

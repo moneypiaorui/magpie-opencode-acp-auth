@@ -14,23 +14,32 @@ import {
   currentAccountEnv,
   dropProfile,
   emailOfAuth,
+  ensureProfileDir,
+  findMatchingProfiles,
   inAccount,
+  isKeptProfileId,
   isValidProfileId,
   isExistingProfileDir,
+  keptProfileIdFor,
   toolHomes,
   newProfile,
   parseExportedCredentials,
   profileDirOf,
   profileIdOfAuth,
+  profileMetaPath,
+  readProfileMeta,
   sameAccount,
   startOAuthLogin,
   subOfAuth,
+  withSelectAccountPrompt,
+  writeProfileMeta,
 } from "../lib/accounts.mjs"
 import {
   catalogCachePath,
   exportGoogleCredentials,
   importCredentials,
   killProcessTree,
+  listCachedAccountCatalogs,
   parseAuthListJson,
   probeAuth,
   readCachedCatalog,
@@ -47,6 +56,7 @@ describe("lib/accounts.mjs & multi-account CLI helpers", () => {
   const envKeys = [
     "OPENCODE_ACP_ACCOUNTS_DIR",
     "OPENCODE_ACP_CATALOG_CACHE",
+    "MOCK_ACP_AUTH_FILE",
     "MOCK_ACP_LOG",
     "MOCK_ACP_LEGACY_TEXT_AUTH",
     "MOCK_OAUTH_BOOT_POLLS",
@@ -382,5 +392,114 @@ describe("lib/accounts.mjs & multi-account CLI helpers", () => {
     assert.equal(abandoned, true)
     assert.equal(fs.existsSync(p4.dir), false)
     await login5.cancel()
+  })
+
+  it("injects prompt=select_account, manages kept/profile metadata, excludes kept catalogs, and aborts OAuth startup cleanly", async () => {
+    // 1. withSelectAccountPrompt URL handling
+    const googleUrl = "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb"
+    const injected = new URL(withSelectAccountPrompt(googleUrl))
+    assert.equal(injected.searchParams.get("prompt"), "select_account")
+    assert.equal(injected.searchParams.get("client_id"), "abc")
+
+    const alreadyPrompted = "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&prompt=consent"
+    assert.equal(withSelectAccountPrompt(alreadyPrompted), alreadyPrompted)
+    assert.equal(withSelectAccountPrompt("https://example.com/oauth?client_id=abc"), "https://example.com/oauth?client_id=abc")
+    assert.equal(withSelectAccountPrompt("http://accounts.google.com/o/oauth2/v2/auth"), "http://accounts.google.com/o/oauth2/v2/auth")
+    assert.equal(withSelectAccountPrompt("not-a-url"), "not-a-url")
+    assert.equal(withSelectAccountPrompt(""), "")
+
+    // 2. kept profile IDs, metadata index, catalog.json fallback, and listCachedAccountCatalogs filtering
+    const keptId = keptProfileIdFor("  Alice@Example.com ")
+    assert.equal(isKeptProfileId(keptId), true)
+    assert.equal(isValidProfileId(keptId), true)
+    assert.equal(keptId, keptProfileIdFor("alice@example.com"))
+    assert.equal(keptProfileIdFor("   "), "")
+    assert.equal(isKeptProfileId("a1b2c3d4e5f60708"), false)
+
+    const kept = ensureProfileDir(keptId)
+    writeProfileMeta(kept.dir, { email: "alice@example.com", sub: "sub-alice", credentialId: "cred-a" })
+    assert.equal(fs.existsSync(profileMetaPath(kept.dir)), true)
+    writeCachedCatalog([{ id: "gemini-4-neon", acpId: "google-ai-plan/gemini-4-neon", name: "Neon", efforts: [] }], "alice@example.com", kept.dir)
+
+    const iso1 = newProfile()
+    writeProfileMeta(iso1.dir, { email: "alice@example.com", sub: "sub-alice" })
+    const iso2 = newProfile()
+    // Legacy profile without profile.json — falls back to catalog.json email
+    writeCachedCatalog([{ id: "gemini-4-carbon", acpId: "google-ai-plan/gemini-4-carbon", name: "Carbon", efforts: [] }], "alice@example.com", iso2.dir)
+    assert.equal(readProfileMeta(iso2.dir)?.email, "alice@example.com")
+
+    const withoutKept = findMatchingProfiles({ email: "alice@example.com", sub: "sub-alice" })
+    assert.deepEqual(withoutKept.map(p => p.id).sort(), [iso1.id, iso2.id].sort())
+
+    const excluded = findMatchingProfiles({ email: "alice@example.com" }, { excludeProfileId: iso1.id })
+    assert.deepEqual(excluded.map(p => p.id), [iso2.id])
+
+    const withKept = findMatchingProfiles({ email: "alice@example.com" }, { includeKept: true })
+    assert.equal(withKept.some(p => p.id === keptId), true)
+
+    const cachedCatalogs = listCachedAccountCatalogs()
+    assert.equal(cachedCatalogs.has("profile:" + keptId), false, "kept backup dir must be excluded from cached account catalogs")
+    assert.equal(cachedCatalogs.has("profile:" + iso2.id), true)
+
+    // 3. startOAuthLogin selectAccount option & default-profile (profileDir=null) OAuth
+    const defaultAuthFile = path.join(tmpRoot, "default-oauth-auth.json")
+    fs.writeFileSync(defaultAuthFile, "[]")
+    process.env.MOCK_ACP_AUTH_FILE = defaultAuthFile
+    process.env.MOCK_OAUTH_EMAIL = "default-oauth@example.com"
+    process.env.MOCK_OAUTH_SUB = "sub-default-oauth"
+    process.env.MOCK_OAUTH_PENDING_POLLS = "0"
+
+    const loginWithPrompt = await startOAuthLogin(MOCK_CLI, null, {
+      spawnOpencode,
+      killProcessTree,
+      pollIntervalMs: 25,
+      selectAccount: true,
+    })
+    assert.equal(loginWithPrompt.error, undefined)
+    assert.equal(new URL(loginWithPrompt.url).searchParams.get("prompt"), "select_account")
+    const doneDefault = await loginWithPrompt.finish()
+    assert.equal(doneDefault.ok, true)
+    const defaultAuth = await probeAuth(MOCK_CLI, { standalone: false })
+    assert.equal(defaultAuth.signedIn, true)
+    assert.equal(defaultAuth.email, "default-oauth@example.com")
+
+    const pNoPrompt = newProfile()
+    const loginNoPrompt = await startOAuthLogin(MOCK_CLI, pNoPrompt.dir, {
+      spawnOpencode,
+      killProcessTree,
+      pollIntervalMs: 25,
+      selectAccount: false,
+    })
+    assert.equal(loginNoPrompt.error, undefined)
+    assert.equal(new URL(loginNoPrompt.url).searchParams.has("prompt"), false)
+    await loginNoPrompt.cancel()
+
+    // 4. Startup AbortSignal cancellation (pre-aborted and mid-boot)
+    const preAborted = new AbortController()
+    preAborted.abort()
+    const preRes = await startOAuthLogin(MOCK_CLI, pNoPrompt.dir, {
+      spawnOpencode,
+      killProcessTree,
+      signal: preAborted.signal,
+    })
+    assert.match(preRes.error || "", /cancelled/i)
+
+    process.env.MOCK_OAUTH_NO_INTEGRATION = "1"
+    const midAc = new AbortController()
+    let midAbandoned = false
+    const pMid = newProfile()
+    setTimeout(() => midAc.abort(), 150)
+    const midRes = await startOAuthLogin(MOCK_CLI, pMid.dir, {
+      spawnOpencode,
+      killProcessTree,
+      signal: midAc.signal,
+      onAbandon: () => {
+        midAbandoned = true
+        dropProfile(pMid.dir)
+      },
+    })
+    assert.match(midRes.error || "", /cancelled/i)
+    assert.equal(midAbandoned, true)
+    assert.equal(fs.existsSync(pMid.dir), false)
   })
 })

@@ -32,14 +32,20 @@ import { MOCK_ACP_PATH, withEnv, withTempDir } from "./helpers/test-utils.mjs"
 
 describe("lib/opencode-cli.mjs & opencode.mjs", () => {
   const previousStateDir = process.env.OPENCODE_ACP_STATE_DIR
+  const previousAccountsDir = process.env.OPENCODE_ACP_ACCOUNTS_DIR
   let stateDir
+  let accountsRoot
   before(() => {
     stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-catalog-state-"))
+    accountsRoot = path.join(stateDir, "accounts")
     process.env.OPENCODE_ACP_STATE_DIR = stateDir
+    process.env.OPENCODE_ACP_ACCOUNTS_DIR = accountsRoot
   })
   after(async () => {
     if (previousStateDir === undefined) delete process.env.OPENCODE_ACP_STATE_DIR
     else process.env.OPENCODE_ACP_STATE_DIR = previousStateDir
+    if (previousAccountsDir === undefined) delete process.env.OPENCODE_ACP_ACCOUNTS_DIR
+    else process.env.OPENCODE_ACP_ACCOUNTS_DIR = previousAccountsDir
     await removeDirSafe(stateDir)
   })
 

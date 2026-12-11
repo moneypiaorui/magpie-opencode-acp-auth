@@ -13,7 +13,8 @@ import pluginDefault, {
   resolveModelSpec,
 } from "../index.mjs"
 import { activeSessions } from "../lib/acp-session.mjs"
-import { removeDirSafe } from "../lib/opencode-cli.mjs"
+import { isKeptProfileId } from "../lib/accounts.mjs"
+import { listCachedAccountCatalogs, removeDirSafe } from "../lib/opencode-cli.mjs"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const MOCK_CLI = path.join(__dirname, "fixtures", "mock-opencode-acp.mjs")
@@ -47,6 +48,7 @@ describe("OpencodeAcpBridgePlugin mock ACP integration", () => {
   let tmpDir
   let logFile
   let cacheFile
+  let defaultAccountsDir
   let prevBin
   let prevCache
   let prevLog
@@ -55,10 +57,12 @@ describe("OpencodeAcpBridgePlugin mock ACP integration", () => {
   let prevCatalogFail
 
   const previousStateDir = process.env.OPENCODE_ACP_STATE_DIR
+  const previousAccountsDir = process.env.OPENCODE_ACP_ACCOUNTS_DIR
   before(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-bridge-test-"))
     logFile = path.join(tmpDir, "mock-acp.jsonl")
     cacheFile = path.join(tmpDir, "catalog-cache.json")
+    defaultAccountsDir = path.join(tmpDir, "accounts")
     prevBin = process.env.OPENCODE_ACP_BIN
     prevCache = process.env.OPENCODE_ACP_CATALOG_CACHE
     prevLog = process.env.MOCK_ACP_LOG
@@ -67,6 +71,7 @@ describe("OpencodeAcpBridgePlugin mock ACP integration", () => {
     prevCatalogFail = process.env.MOCK_ACP_CATALOG_FAIL
 
     process.env.OPENCODE_ACP_STATE_DIR = path.join(tmpDir, "state")
+    process.env.OPENCODE_ACP_ACCOUNTS_DIR = defaultAccountsDir
     process.env.OPENCODE_ACP_BIN = MOCK_CLI
     process.env.OPENCODE_ACP_CATALOG_CACHE = cacheFile
     process.env.MOCK_ACP_LOG = logFile
@@ -77,18 +82,24 @@ describe("OpencodeAcpBridgePlugin mock ACP integration", () => {
 
   afterEach(async () => {
     await resetBridgeStateForTests()
+    process.env.OPENCODE_ACP_ACCOUNTS_DIR = defaultAccountsDir
     process.env.OPENCODE_ACP_BIN = MOCK_CLI
     delete process.env.MOCK_ACP_SIGNED_OUT
     delete process.env.MOCK_ACP_AUTH_STDERR_FAIL
     delete process.env.MOCK_ACP_CATALOG_FAIL
+    delete process.env.MOCK_OAUTH_START_FAIL
+    delete process.env.MOCK_OAUTH_NO_INTEGRATION
     if (fs.existsSync(logFile)) fs.unlinkSync(logFile)
     if (fs.existsSync(cacheFile)) fs.unlinkSync(cacheFile)
+    await removeDirSafe(defaultAccountsDir)
     assert.equal(activeSessions.size, 0, "all ACP sessions should be cleaned up after each test")
   })
 
   after(async () => {
     if (previousStateDir === undefined) delete process.env.OPENCODE_ACP_STATE_DIR
     else process.env.OPENCODE_ACP_STATE_DIR = previousStateDir
+    if (previousAccountsDir === undefined) delete process.env.OPENCODE_ACP_ACCOUNTS_DIR
+    else process.env.OPENCODE_ACP_ACCOUNTS_DIR = previousAccountsDir
     await resetBridgeStateForTests()
     if (prevBin === undefined) delete process.env.OPENCODE_ACP_BIN
     else process.env.OPENCODE_ACP_BIN = prevBin
@@ -121,13 +132,24 @@ describe("OpencodeAcpBridgePlugin mock ACP integration", () => {
     assert.equal(customCfg.provider[PROVIDER_ID].name, "Custom Label")
     assert.equal(customCfg.provider[PROVIDER_ID].extra, 1)
 
-    // Signed-out failure path
+    // Signed-out path falls back directly to browser OAuth (with prompt=select_account)
     process.env.MOCK_ACP_SIGNED_OUT = "1"
+    process.env.MOCK_OAUTH_PENDING_POLLS = "0"
     const failedAuth = await plugin.auth.methods[0].authorize()
     assert.equal(failedAuth.method, "auto")
+    assert.equal(new URL(failedAuth.url).searchParams.get("prompt"), "select_account")
     const failedCb = await failedAuth.callback()
     assert.equal(failedCb.type, "failed")
-    assert.match(failedCb.error, /not signed in/i)
+    assert.match(failedCb.error, /no Google AI plan credentials/i)
+    delete process.env.MOCK_OAUTH_PENDING_POLLS
+
+    // Signed-out OAuth start failure propagates cleanly
+    process.env.MOCK_OAUTH_START_FAIL = "1"
+    const startFailAuth = await plugin.auth.methods[0].authorize()
+    const startFailCb = await startFailAuth.callback()
+    assert.equal(startFailCb.type, "failed")
+    assert.match(startFailCb.error, /Simulated OAuth start failure/i)
+    delete process.env.MOCK_OAUTH_START_FAIL
 
     // Signed-out with explicit auth CLI stderr error
     process.env.MOCK_ACP_AUTH_STDERR_FAIL = "1"
@@ -1486,7 +1508,7 @@ describe("OpencodeAcpBridgePlugin mock ACP integration", () => {
       const afterNewCount = readJsonLines(logFile).filter(e => e.event === "session_new" && e.accountEmail === "alice@example.com").length
       assert.equal(afterNewCount, beforeNewCount, "Account 1 warm session must survive Account 2 burst")
     } finally {
-      delete process.env.OPENCODE_ACP_ACCOUNTS_DIR
+      process.env.OPENCODE_ACP_ACCOUNTS_DIR = defaultAccountsDir
       delete process.env.MOCK_ACP_AUTH_FILE
       delete process.env.MOCK_OAUTH_EMAIL
       delete process.env.MOCK_OAUTH_SUB
@@ -1495,7 +1517,7 @@ describe("OpencodeAcpBridgePlugin mock ACP integration", () => {
     }
   })
 
-  it("auto-isolates second local account, detects default-account drift with failover-safe 401, and imports exported accounts", async () => {
+  it("auto-isolates second local account, backs up default account against CLI drift, falls back to failover-safe 401 without backup, and imports exported accounts", async () => {
     const accountsRoot = path.join(tmpDir, "multi-drift-accounts")
     const defaultAuthFile = path.join(tmpDir, "default-drift-auth.json")
     process.env.OPENCODE_ACP_ACCOUNTS_DIR = accountsRoot
@@ -1524,6 +1546,9 @@ describe("OpencodeAcpBridgePlugin mock ACP integration", () => {
       const aliceAuth = await (await plugin.auth.methods[0].authorize()).callback()
       assert.equal(aliceAuth.type, "success")
       assert.equal(aliceAuth.key, "opencode-acp")
+      const keptDirs = fs.readdirSync(accountsRoot).filter(name => isKeptProfileId(name))
+      assert.equal(keptDirs.length, 1, "default sign-in must create a kept backup profile")
+      assert.equal(listCachedAccountCatalogs().has(`profile:${keptDirs[0]}`), false)
 
       // Switch local default opencode CLI to Bob
       fs.writeFileSync(defaultAuthFile, JSON.stringify([credBob]))
@@ -1535,8 +1560,24 @@ describe("OpencodeAcpBridgePlugin mock ACP integration", () => {
       assert.ok(bobIsolated.metadata.profileId, "second local account must be materialized in isolated profile")
       assert.equal(bobIsolated.key, `opencode-acp:${bobIsolated.metadata.profileId}`)
 
-      // Alice's loader now detects that default opencode drifted to Bob and returns failover-safe 401 (no X-Magpie-No-Retry)
+      // Alice stays resilient via her kept backup even after default opencode CLI switched to Bob
       const aliceClient = await plugin.auth.loader(async () => aliceAuth)
+      const backupRes = await aliceClient.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        body: JSON.stringify({
+          model: "gemini-4-neon",
+          stream: false,
+          messages: [{ role: "user", content: "[TEST:WHOAMI]" }],
+        }),
+      })
+      assert.equal(backupRes.status, 200)
+      assert.match((await backupRes.json()).content.find(b => b.type === "text")?.text || "", /email=alice@example\.com/)
+      const aliceBackupModels = await plugin.provider.models(undefined, { auth: aliceAuth, refresh: true })
+      assert.ok(aliceBackupModels["gemini-4-neon"])
+      assert.equal(listCachedAccountCatalogs().has(`profile:${keptDirs[0]}`), false, "kept backup catalog must stay excluded from cached account catalogs")
+
+      // Once Alice's kept backup is absent, drift to Bob triggers failover-safe 401 (no X-Magpie-No-Retry)
+      await removeDirSafe(path.join(accountsRoot, keptDirs[0]))
       const driftedRes = await aliceClient.fetch("http://opencode-acp.local/v1/messages", {
         method: "POST",
         body: JSON.stringify({
@@ -1607,10 +1648,123 @@ describe("OpencodeAcpBridgePlugin mock ACP integration", () => {
       const dirsAfter = new Set(fs.readdirSync(accountsRoot))
       assert.deepEqual([...dirsAfter], [...dirsBefore], "failed OAuth must drop its temporary profile dir")
     } finally {
-      delete process.env.OPENCODE_ACP_ACCOUNTS_DIR
+      process.env.OPENCODE_ACP_ACCOUNTS_DIR = defaultAccountsDir
       delete process.env.MOCK_ACP_AUTH_FILE
       delete process.env.MOCK_OAUTH_OUTCOME
       delete process.env.MOCK_OAUTH_PENDING_POLLS
+    }
+  })
+
+  it("supports direct Method 0 browser OAuth, cancellation cleanup, in-place re-import, and stale profile retirement", async () => {
+    const accountsRoot = path.join(tmpDir, "login-polish-accounts")
+    const defaultAuthFile = path.join(tmpDir, "login-polish-default-auth.json")
+    process.env.OPENCODE_ACP_ACCOUNTS_DIR = accountsRoot
+    process.env.MOCK_ACP_AUTH_FILE = defaultAuthFile
+
+    try {
+      fs.writeFileSync(defaultAuthFile, "[]")
+      const plugin = await OpencodeAcpBridgePlugin()
+
+      // 1. Unsigned-in Method 0 opens browser OAuth directly into default profile and saves a kept backup
+      process.env.MOCK_OAUTH_EMAIL = "direct@example.com"
+      process.env.MOCK_OAUTH_SUB = "sub-direct"
+      process.env.MOCK_OAUTH_PENDING_POLLS = "0"
+      const directFlow = await plugin.auth.methods[0].authorize()
+      assert.equal(directFlow.method, "auto")
+      assert.equal(new URL(directFlow.url).searchParams.get("prompt"), "select_account")
+      const directAuth = await directFlow.callback()
+      assert.equal(directAuth.type, "success")
+      assert.equal(directAuth.key, "opencode-acp")
+      assert.equal(directAuth.accountId, "direct@example.com")
+      assert.equal(fs.readdirSync(accountsRoot).some(name => isKeptProfileId(name)), true)
+
+      // Default CLI sign-out still serves direct@example.com via its kept backup
+      fs.writeFileSync(defaultAuthFile, "[]")
+      const directClient = await plugin.auth.loader(async () => directAuth)
+      const directRes = await directClient.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        body: JSON.stringify({ model: "gemini-4-neon", stream: false, messages: [{ role: "user", content: "[TEST:WHOAMI]" }] }),
+      })
+      assert.equal(directRes.status, 200)
+      assert.match((await directRes.json()).content.find(b => b.type === "text")?.text || "", /email=direct@example\.com/)
+
+      // 2. Startup and mid-flow cancellation leave zero stray profile dirs
+      const dirsBeforeCancel = new Set(fs.readdirSync(accountsRoot))
+      const preAbort = new AbortController()
+      preAbort.abort()
+      const m0Aborted = await (await plugin.auth.methods[0].authorize({}, { signal: preAbort.signal })).callback()
+      assert.equal(m0Aborted.type, "failed")
+      assert.match(m0Aborted.error, /cancelled/i)
+
+      const impPreAborted = await plugin.auth.import(["[]"], { signal: preAbort.signal })
+      assert.equal(impPreAborted.type, "failed")
+      assert.match(impPreAborted.error, /cancelled/i)
+
+      process.env.MOCK_OAUTH_NO_INTEGRATION = "1"
+      const m1StartAc = new AbortController()
+      setTimeout(() => m1StartAc.abort(), 120)
+      const m1StartAborted = await (await plugin.auth.methods[1].authorize({}, { signal: m1StartAc.signal })).callback()
+      assert.equal(m1StartAborted.type, "failed")
+      assert.match(m1StartAborted.error, /cancelled/i)
+      delete process.env.MOCK_OAUTH_NO_INTEGRATION
+
+      process.env.MOCK_OAUTH_OUTCOME = "hang"
+      const m1Flow = await plugin.auth.methods[1].authorize()
+      assert.equal(new URL(m1Flow.url).searchParams.get("prompt"), "select_account")
+      const m1CbAc = new AbortController()
+      setTimeout(() => m1CbAc.abort(), 80)
+      const m1CbAborted = await m1Flow.callback("", { signal: m1CbAc.signal })
+      assert.equal(m1CbAborted.type, "failed")
+      assert.match(m1CbAborted.error, /cancelled/i)
+      delete process.env.MOCK_OAUTH_OUTCOME
+      assert.deepEqual(new Set(fs.readdirSync(accountsRoot)), dirsBeforeCancel, "cancelled flows must leave no stray dirs")
+
+      // 3. Repeated auth.import reuses existing isolated profile in-place (no duplicate dirs)
+      const daveExport = JSON.stringify([
+        { id: "cred_dave_1", integrationID: "google-ai-plan", label: "dave@example.com", active: true, value: { type: "oauth", metadata: { email: "dave@example.com", sub: "sub-dave" } } },
+      ])
+      const imp1 = await plugin.auth.import([daveExport])
+      assert.equal(imp1.length, 1)
+      assert.equal(imp1[0].type, "success")
+      const daveProfile1 = imp1[0].metadata.profileId
+      const dirsAfterImp1 = fs.readdirSync(accountsRoot).filter(n => !isKeptProfileId(n))
+      assert.deepEqual(dirsAfterImp1, [daveProfile1])
+
+      const daveExportRefresh = JSON.stringify([
+        { id: "cred_dave_2", integrationID: "google-ai-plan", label: "dave@example.com", active: true, value: { type: "oauth", metadata: { email: "dave@example.com", sub: "sub-dave" } } },
+      ])
+      const imp2 = await plugin.auth.import([daveExportRefresh])
+      assert.equal(imp2.length, 1)
+      assert.equal(imp2[0].type, "success")
+      assert.equal(imp2[0].metadata.profileId, daveProfile1, "re-importing same account must reuse existing profileId in-place")
+      assert.deepEqual(fs.readdirSync(accountsRoot).filter(n => !isKeptProfileId(n)), [daveProfile1])
+
+      // 4. Browser OAuth re-login of same account retires the superseded isolated profile directory
+      process.env.MOCK_OAUTH_EMAIL = "dave@example.com"
+      process.env.MOCK_OAUTH_SUB = "sub-dave"
+      process.env.MOCK_OAUTH_PENDING_POLLS = "0"
+      const reLoginFlow = await plugin.auth.methods[1].authorize()
+      const reLoginAuth = await reLoginFlow.callback()
+      assert.equal(reLoginAuth.type, "success")
+      const daveProfile2 = reLoginAuth.metadata.profileId
+      assert.notEqual(daveProfile2, daveProfile1)
+      assert.equal(fs.existsSync(path.join(accountsRoot, daveProfile1)), false, "superseded profile dir must be removed after browser OAuth re-login")
+      assert.deepEqual(fs.readdirSync(accountsRoot).filter(n => !isKeptProfileId(n)), [daveProfile2])
+
+      // 5. Re-isolating second local CLI account via Method 0 also reuses its existing isolated profile in-place
+      fs.writeFileSync(defaultAuthFile, daveExportRefresh)
+      const reIsoAuth = await (await plugin.auth.methods[0].authorize()).callback()
+      assert.equal(reIsoAuth.type, "success")
+      assert.equal(reIsoAuth.metadata.profileId, daveProfile2)
+      assert.deepEqual(fs.readdirSync(accountsRoot).filter(n => !isKeptProfileId(n)), [daveProfile2])
+    } finally {
+      process.env.OPENCODE_ACP_ACCOUNTS_DIR = defaultAccountsDir
+      delete process.env.MOCK_ACP_AUTH_FILE
+      delete process.env.MOCK_OAUTH_EMAIL
+      delete process.env.MOCK_OAUTH_SUB
+      delete process.env.MOCK_OAUTH_PENDING_POLLS
+      delete process.env.MOCK_OAUTH_NO_INTEGRATION
+      delete process.env.MOCK_OAUTH_OUTCOME
     }
   })
 

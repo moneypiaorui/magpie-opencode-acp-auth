@@ -57,7 +57,9 @@ async function runMockStress() {
   const logFile = path.join(tmpDir, "mock-acp.jsonl")
   const cacheFile = path.join(tmpDir, "catalog-cache.json")
   const previousStateDir = process.env.OPENCODE_ACP_STATE_DIR
+  const previousAccountsDir = process.env.OPENCODE_ACP_ACCOUNTS_DIR
   process.env.OPENCODE_ACP_STATE_DIR = path.join(tmpDir, "state")
+  process.env.OPENCODE_ACP_ACCOUNTS_DIR = path.join(tmpDir, "accounts")
   process.env.OPENCODE_ACP_BIN = MOCK_CLI
   process.env.OPENCODE_ACP_CATALOG_CACHE = cacheFile
   process.env.MOCK_ACP_LOG = logFile
@@ -283,6 +285,8 @@ async function runMockStress() {
     await resetBridgeStateForTests()
     if (previousStateDir === undefined) delete process.env.OPENCODE_ACP_STATE_DIR
     else process.env.OPENCODE_ACP_STATE_DIR = previousStateDir
+    if (previousAccountsDir === undefined) delete process.env.OPENCODE_ACP_ACCOUNTS_DIR
+    else process.env.OPENCODE_ACP_ACCOUNTS_DIR = previousAccountsDir
     await removeDirSafe(tmpDir)
   }
 }
