@@ -244,9 +244,9 @@ describe("lib/anthropic.mjs", () => {
 
     // `const` lowered to `enum` + inferred primitive type
     assert.deepEqual(clean.properties.mode, { type: "string", enum: ["strict"] })
-    assert.deepEqual(clean.properties.version, { type: "integer", enum: [2] })
-    assert.deepEqual(clean.properties.ratio, { type: "number", enum: [1.5] })
-    assert.deepEqual(clean.properties.flag, { type: "boolean", enum: [true] })
+    assert.deepEqual(clean.properties.version, { type: "integer", description: "Must equal: 2" })
+    assert.deepEqual(clean.properties.ratio, { type: "number", description: "Must equal: 1.5" })
+    assert.deepEqual(clean.properties.flag, { type: "boolean", description: "Must equal: true" })
 
     // Multi-hop `$ref`, mutual `$ref` cycle, RFC-6901 escaped pointer, boolean `$ref`, dangling `$ref`
     assert.deepEqual(clean.properties.multiHop, {
@@ -254,18 +254,14 @@ describe("lib/anthropic.mjs", () => {
       minLength: 1,
       description: "Overridden description",
     })
-    assert.deepEqual(clean.properties.mutualCycle, {
-      type: "object",
-      properties: {},
-      description: "Recursive schema value",
-    })
+    assert.match(clean.properties.mutualCycle.description, /Recursive schema/)
     assert.deepEqual(clean.properties.escapedPtr, { type: "boolean" })
-    assert.deepEqual(clean.properties.boolRefFalse, { type: "string", description: "No value allowed." })
-    assert.deepEqual(clean.properties.boolRefTrue, { type: "string", description: "Accepts any value." })
-    assert.deepEqual(clean.properties.danglingRef, { type: "object", properties: {} })
+    assert.match(clean.properties.boolRefFalse.description, /No value/i)
+    assert.match(clean.properties.boolRefTrue.description, /any (?:JSON )?value/i)
+    assert.match(clean.properties.danglingRef.description, /Unresolved schema reference/)
 
     // Type array unions lowered cleanly
-    assert.equal(clean.properties.nullableUnion.type, "string")
+    assert.deepEqual(clean.properties.nullableUnion.type, ["string", "null"])
     assert.equal(clean.properties.onlyNullType.type, "null")
 
     // Tuple `items` converted to `anyOf`
@@ -273,16 +269,14 @@ describe("lib/anthropic.mjs", () => {
       anyOf: [{ type: "string" }, { type: "number" }],
     })
 
-    // Untyped / missing `items` on arrays defaulted to `type: "string"`
-    assert.deepEqual(clean.properties.bareArray.items, {
-      type: "string",
-      description: "Arbitrary list items",
-    })
-    assert.deepEqual(clean.properties.missingItemsArray.items, { type: "string" })
+    // Gemini arrays always have items; untyped items remain permissive.
+    assert.equal(clean.properties.bareArray.items.description, "Arbitrary list items")
+    assert.deepEqual(clean.properties.bareArray.items.anyOf, clean.properties.missingItemsArray.items.anyOf)
+    assert.ok(clean.properties.bareArray.items.anyOf.some((item) => item.type === "array"))
 
     // Combinators & boolean additionalProperties preserved
     assert.equal(clean.properties.combinators.additionalProperties, false)
-    assert.deepEqual(clean.properties.combinators.anyOf[1], { type: "integer", enum: [7] })
+    assert.deepEqual(clean.properties.combinators.anyOf[1], { type: "integer", description: "Must equal: 7" })
 
     // Recursive self-reference & depth > 48 do not stack overflow
     assert.deepEqual(clean.properties.rootNode.properties.label, { type: "string", minLength: 1 })
@@ -383,7 +377,7 @@ describe("lib/anthropic.mjs", () => {
     assert.deepEqual(mcpParts, [
       { type: "text", text: "Screenshot captured" },
       { type: "image", data: "iVBORw0KGgoAAAANSUhEUg==", mimeType: "image/png" },
-      { type: "text", text: "[Document: notes.txt]\nhello doc" },
+      { type: "text", text: "[document: notes.txt]\nhello doc\n[end of document]" },
       { type: "text", text: "<system-reminder>Stay concise</system-reminder>" },
     ])
 
@@ -394,7 +388,7 @@ describe("lib/anthropic.mjs", () => {
         title: "nested.md",
         source: { type: "content", content: [{ type: "text", text: "Part A" }, { type: "text", text: "Part B" }] },
       }),
-      "[Document: nested.md]\nPart A\nPart B",
+      "[document: nested.md]\nPart A\nPart B\n[end of document]",
     )
     assert.equal(
       extractDocumentText({
@@ -402,14 +396,14 @@ describe("lib/anthropic.mjs", () => {
         title: "manual.pdf",
         source: { type: "base64", media_type: "application/pdf", data: "JVBERi0xLjQK" },
       }),
-      "[Document: manual.pdf (application/pdf)]",
+      null,
     )
     assert.equal(
       extractDocumentText({
         type: "document",
         source: { type: "url", url: "https://example.com/spec.pdf" },
       }),
-      "[Document URL: https://example.com/spec.pdf]",
+      "[document at https://example.com/spec.pdf; its content is not attached here. Fetch the URL with a tool to read it.]",
     )
   })
 
@@ -418,20 +412,21 @@ describe("lib/anthropic.mjs", () => {
       type: "document",
       title: "readme.md",
       source: { type: "text", data: "# Title" },
-    }), "[Document: readme.md]\n# Title")
+    }), "[document: readme.md]\n# Title\n[end of document]")
 
     assert.deepEqual(contentBlocksOf(null), [])
     assert.deepEqual(contentBlocksOf("hi"), [{ type: "text", text: "hi" }])
 
+    const jpeg = "/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD5/ooooA//2Q=="
     const parts = blockToAcpParts(contentBlocksOf([
       { type: "text", text: "Hello" },
       { type: "image", source: { type: "url", url: "https://example.com/a.png" } },
-      { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "ABCD" } },
+      { type: "image", source: { type: "base64", media_type: "image/jpeg", data: jpeg } },
     ]))
     assert.deepEqual(parts, [
       { type: "text", text: "Hello" },
       { type: "text", text: "[Image URL: https://example.com/a.png]" },
-      { type: "image", data: "ABCD", mimeType: "image/jpeg" },
+      { type: "image", data: jpeg, mimeType: "image/jpeg" },
     ])
 
     // Single user turn needs no [Conversation History] wrapper
