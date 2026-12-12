@@ -1,6 +1,7 @@
 import { resetSessionLedgerForTests } from "./lib/session-ledger.mjs"
-import { AGENT_SUMMARY_SCOPE, agentSummaryAsk, canonicalBody, movedOnVerdict, namedWorkDirectory, outputFormatReminder, promptSuggestionAsk, replayHistoryProblem, requestSessionScope } from "./lib/history.mjs"
+import { AGENT_SUMMARY_SCOPE, agentSummaryAsk, canonicalBody, historyRows, movedOnVerdict, namedWorkDirectory, outputFormatReminder, promptSuggestionAsk, replayHistoryProblem, requestSessionScope } from "./lib/history.mjs"
 import { createHash } from "node:crypto"
+import { readFileSync } from "node:fs"
 import {
   accountKeyOf,
   cancelPendingOAuthLogin,
@@ -40,13 +41,14 @@ import {
   trailingMessages,
   validateBody,
 } from "./lib/anthropic.mjs"
-import { OpencodeAcpSession, reapAllSessionsSync } from "./lib/acp-session.mjs"
+import { OpencodeAcpSession, reapAllSessionsSync, stopAllStandby, stopStandbyForAccount, warmStandby } from "./lib/acp-session.mjs"
 import {
   exportGoogleCredentials,
   FALLBACK_MODELS,
   findOpencodeCli,
   GOOGLE_PLAN_PREFIX,
   importCredentials,
+  invalidateOpencodeCliCache,
   killProcessTree,
   probeAcpCatalog,
   probeAuth,
@@ -54,6 +56,7 @@ import {
   listCachedAccountCatalogs,
   CATALOG_CACHE_TTL_MS,
   spawnOpencode,
+  warmWinSystemProxy,
   writeCachedCatalog,
 } from "./lib/opencode-cli.mjs"
 
@@ -61,6 +64,15 @@ export const PROVIDER_ID = "opencode-acp"
 export const PROVIDER_NAME = "OpenCode ACP (Google AI)"
 const NPM_ANTHROPIC = "@ai-sdk/anthropic"
 const IDLE_TTL_MS = 30 * 60 * 1000
+function loadPluginIcon() {
+  try {
+    const svg = readFileSync(new URL("./assets/icon.svg", import.meta.url))
+    return `data:image/svg+xml;base64,${svg.toString("base64")}`
+  } catch {
+    return undefined
+  }
+}
+const PLUGIN_ICON = loadPluginIcon()
 function positiveProcessLimit(value, fallback) {
   const parsed = Number(value)
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback
@@ -357,6 +369,9 @@ function closeAccountSessions(accountKey) {
       stopSessionInBackground(proc)
     }
   }
+  const stopStandby = stopStandbyForAccount(accountKey).catch(() => {})
+  pendingStops.add(stopStandby)
+  stopStandby.finally(() => pendingStops.delete(stopStandby))
 }
 
 function retireSupersededProfiles(identity, keepProfileId) {
@@ -687,6 +702,9 @@ export function resolveModelSpec(catalog, rawModel) {
 }
 
 function streamResponse(sse, body, rawModel) {
+  if (body.stream === false && typeof sse.toJsonResponse === "function") {
+    return sse.toJsonResponse(rawModel)
+  }
   const headers = {
     "Content-Type": "text/event-stream; charset=utf-8",
     "Cache-Control": "no-cache",
@@ -716,6 +734,7 @@ export async function resetBridgeStateForTests() {
   for (const proc of procs) {
     await proc.stop().catch(() => {})
   }
+  await stopAllStandby().catch(() => {})
   if (pendingStops.size > 0) {
     await Promise.allSettled([...pendingStops])
   }
@@ -728,6 +747,8 @@ export async function resetBridgeStateForTests() {
   if (pendingAuthProbe) {
     await pendingAuthProbe.catch(() => {})
   }
+  await stopAllStandby().catch(() => {})
+  invalidateOpencodeCliCache()
 }
 
 const IMPORT_FROM_EN = "Choose or paste JSON exported by `opencode auth export google-ai-plan` (or `opencode auth export`). Each Google AI plan account is imported into its own isolated OpenCode profile."
@@ -973,6 +994,7 @@ export async function OpencodeAcpBridgePlugin() {
   return {
     auth: {
       provider: PROVIDER_ID,
+      ...(PLUGIN_ICON ? { icon: PLUGIN_ICON } : {}),
       same: sameAccount,
       importFrom: IMPORT_FROM_EN,
       importFroms: IMPORT_FROM_LOCALES,
@@ -1136,14 +1158,30 @@ export async function OpencodeAcpBridgePlugin() {
       ],
       loader: async getAuth => {
         const savedAccount = await accountOfAuth(getAuth)
+        const loaderGen = poolGeneration
+        warmWinSystemProxy()
+        const cliPath = findOpencodeCli()
+        const keptBackup = !savedAccount.profileId ? findKeptBackupAccount(savedAccount) : null
         if (
           !savedAccount.profileId
           && (savedAccount.email || savedAccount.sub || savedAccount.credentialId)
-          && !findKeptBackupAccount(savedAccount)
+          && !keptBackup
         ) {
-          const cliPath = findOpencodeCli()
-          if (cliPath && (!defaultAuthCache.value || defaultAuthCache.cliPath !== cliPath)) {
-            void probeDefaultAuthCached(cliPath).catch(() => {})
+          if (cliPath) {
+            if (!defaultAuthCache.value || defaultAuthCache.cliPath !== cliPath) {
+              void probeDefaultAuthCached(cliPath).then(res => {
+                if (poolGeneration === loaderGen && res?.signedIn) {
+                  warmStandby(cliPath, savedAccount)
+                }
+              }).catch(() => {})
+            } else if (defaultAuthCache.value.signedIn) {
+              warmStandby(cliPath, savedAccount)
+            }
+          }
+        } else if (cliPath && !savedAccount.missingProfile) {
+          const targetAccount = keptBackup || savedAccount
+          if (!targetAccount.profileId || (targetAccount.dir && isExistingProfileDir(targetAccount.dir))) {
+            warmStandby(cliPath, targetAccount)
           }
         }
         return {
@@ -1197,8 +1235,9 @@ export async function OpencodeAcpBridgePlugin() {
             }
 
             const rawModel = String(body.model || "")
+            const responseMode = body.stream === false ? "json" : "sse"
             if (promptSuggestionAsk(body)) {
-              const sse = makeAnthropicSseController({ model: rawModel, inputTokens: estimateInputTokens(body) })
+              const sse = makeAnthropicSseController({ model: rawModel, inputTokens: estimateInputTokens(body), mode: responseMode })
               sse.finish({ stopReason: "end_turn" })
               return streamResponse(sse, body, rawModel)
             }
@@ -1212,7 +1251,7 @@ export async function OpencodeAcpBridgePlugin() {
 
             const instructions = extractInstructions(body)
             const subagent = requestHeader(fetchInput, init, "x-magpie-subagent")
-            const workDir = namedWorkDirectory(body, requestHeader(fetchInput, init, "x-magpie-work-dir"))
+            const workDir = namedWorkDirectory(body, requestHeader(fetchInput, init, "x-magpie-work-dir"), instructions)
             let sessionScope = requestSessionScope(fetchInput, init, body)
             if (subagent && agentSummaryAsk(body)) sessionScope += AGENT_SUMMARY_SCOPE
             const baseConvKey = conversationKey(body, sessionScope, workDir, instructions)
@@ -1220,6 +1259,7 @@ export async function OpencodeAcpBridgePlugin() {
 
             const inputTokens = estimateInputTokens(body)
             const { history, toolResults, nonToolBlocks, lastBlocks, isUserLast } = trailingMessages(body.messages)
+            const historyKey = historyRows(history)
             const effectiveModelId = rawModel || model.id
             const signal = init.signal ?? fetchInput?.signal
             const requestModelKey = suffixEffort ? `${model.acpId}#${suffixEffort}` : model.acpId
@@ -1239,7 +1279,7 @@ export async function OpencodeAcpBridgePlugin() {
                 for (const [slotKey, proc] of sessionPool) {
                   if (proc.baseConvKey === convKey || proc.accountKey !== accountKey || proc.sessionScope !== sessionScope ||
                       proc.instructions !== instructions || proc.workDir !== workDir) continue
-                  if (proc.matchesHistoryPrefix(history) || proc.matchRenamedToolResults(history, toolResults) ||
+                  if (proc.matchesHistoryPrefix(historyKey) || proc.matchRenamedToolResults(history, toolResults) ||
                       (proc.turn?.waitingCalls.size && movedOnVerdict(proc.turn.waitingCalls.keys(), body.messages)) ||
                       toolResults.some((block) => proc.turn?.waitingCalls.has(block.tool_use_id))) liveSessions.push([slotKey, proc])
                 }
@@ -1264,6 +1304,7 @@ export async function OpencodeAcpBridgePlugin() {
                     const sse = makeAnthropicSseController({
                       model: effectiveModelId,
                       inputTokens,
+                      mode: responseMode,
                       onCancel: () => void proc.cancelTurn(turn),
                       onFirstEvent: () => proc.notifyStreamStarted(turn),
                     })
@@ -1286,7 +1327,7 @@ export async function OpencodeAcpBridgePlugin() {
                     && proc.workDir === workDir
                     && proc.instructions === instructions
                     && (tools.length === 0 || proc.mcpEnabled)
-                    && proc.matchesIdlePrefix(history)
+                    && proc.matchesIdlePrefix(historyKey)
                   )
                   const chosen = idleCandidates.find(([, proc]) => proc.activeModelKey === requestModelKey)
                     || idleCandidates[0]
@@ -1299,6 +1340,7 @@ export async function OpencodeAcpBridgePlugin() {
                     const sse = makeAnthropicSseController({
                       model: effectiveModelId,
                       inputTokens,
+                      mode: responseMode,
                       onCancel: () => void proc.cancelTurn(turn || undefined),
                       onFirstEvent: () => proc.notifyStreamStarted(turn || undefined),
                     })
@@ -1323,7 +1365,7 @@ export async function OpencodeAcpBridgePlugin() {
                 for (const [key, proc] of liveSessions) {
                   if (
                     proc.turn?.cancelRequested
-                    || (tools.length > 0 && !proc.turn && !proc.mcpEnabled && proc.matchesIdlePrefix(history))
+                    || (tools.length > 0 && !proc.turn && !proc.mcpEnabled && proc.matchesIdlePrefix(historyKey))
                     || (toolResults.length && !isActiveStream(proc) &&
                       proc.turn?.waitingCalls.size && movedOnVerdict(proc.turn.waitingCalls.keys(), body.messages))
                   ) {
@@ -1349,7 +1391,7 @@ export async function OpencodeAcpBridgePlugin() {
                   if (
                     startingSlots.has(convKey)
                     || isActiveStream(primary)
-                    || liveSessions.some(([key, proc]) => key !== convKey && key !== forkedSlotKey && isActiveStream(proc) && proc.matchesHistoryPrefix(history))
+                    || liveSessions.some(([key, proc]) => key !== convKey && key !== forkedSlotKey && isActiveStream(proc) && proc.matchesHistoryPrefix(historyKey))
                     || startingSlots.has(forkedSlotKey)
                     || isActiveStream(sessionPool.get(forkedSlotKey))
                   ) {
@@ -1405,10 +1447,14 @@ export async function OpencodeAcpBridgePlugin() {
 
                 let proc = null
                 let onAbortDuringStart = null
+                const stopTasks = toStop.map(p => {
+                  const task = p.stop().catch(() => {})
+                  pendingStops.add(task)
+                  task.finally(() => pendingStops.delete(task))
+                  return task
+                })
+                step.stopTasks = stopTasks
                 try {
-                  if (toStop.length > 0) {
-                    await Promise.all(toStop.map(p => p.stop().catch(() => {})))
-                  }
                   ensureReservationActive()
 
                   proc = new OpencodeAcpSession({
@@ -1417,6 +1463,7 @@ export async function OpencodeAcpBridgePlugin() {
                     workDir,
                     instructions,
                     tools,
+                    initialModel: model.acpId,
                   })
                   proc.baseConvKey = convKey
                   proc.activeModelKey = requestModelKey
@@ -1452,6 +1499,7 @@ export async function OpencodeAcpBridgePlugin() {
                   const sse = makeAnthropicSseController({
                     model: effectiveModelId,
                     inputTokens,
+                    mode: responseMode,
                     onCancel: () => void proc.cancelTurn(turn || undefined),
                     onFirstEvent: () => proc.notifyStreamStarted(turn || undefined),
                   })
@@ -1465,6 +1513,21 @@ export async function OpencodeAcpBridgePlugin() {
                   startingSlots.delete(slotKey)
                   sessionPool.set(slotKey, proc)
                   trimIdleOverflow(accountKey)
+                  if (
+                    poolGeneration === reservation.generation
+                    && countPoolForAccount(accountKey) < maxPoolSize()
+                    && sessionPool.size + startingSlots.size < maxTotalPoolSize()
+                  ) {
+                    warmStandby(cliPath, account, {
+                      instructions,
+                      workDir,
+                      model: model.acpId,
+                      effort,
+                      thinkingEnabled,
+                      mcpEnabled: tools.length > 0,
+                      tools,
+                    })
+                  }
                   step.proc = proc
                   step.sse = sse
                   step.stepReady = turn.stepReady
@@ -1479,6 +1542,9 @@ export async function OpencodeAcpBridgePlugin() {
                   if (proc) {
                     await proc.stop().catch(() => {})
                   }
+                  if (stopTasks.length > 0) {
+                    await Promise.all(stopTasks)
+                  }
                   if (signal?.aborted && !(err instanceof BridgeError && err.statusCode === 499)) {
                     throw new BridgeError(499, "opencode-acp: request aborted", "request_aborted", { noRetry: true })
                   }
@@ -1487,6 +1553,9 @@ export async function OpencodeAcpBridgePlugin() {
               }
 
               const ready = await step.stepReady
+              if (step.stopTasks?.length > 0 && body.stream === false) {
+                await Promise.all(step.stopTasks)
+              }
               if (!ready.ok) {
                 if (step.proc?.dead && sessionPool.get(step.slotKey) === step.proc) {
                   sessionPool.delete(step.slotKey)

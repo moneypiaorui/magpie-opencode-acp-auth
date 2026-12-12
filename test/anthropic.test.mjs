@@ -557,4 +557,76 @@ describe("lib/anthropic.mjs", () => {
       assert.equal(errBody.error.type, errType)
     }
   })
+
+  it("accumulates responses directly in json mode with full parity to jsonResponseFromStream", async () => {
+    let firstFired = 0
+    const ctrl = makeAnthropicSseController({
+      model: "opencode-acp/gemini-4-neon",
+      inputTokens: 42,
+      mode: "json",
+      onFirstEvent: () => { firstFired++ },
+    })
+    assert.equal(ctrl.stream, null, "json mode must not allocate a ReadableStream")
+    assert.equal(typeof ctrl.toJsonResponse, "function")
+
+    ctrl.pushThinking("Thinking 1. ")
+    ctrl.pushThinking("Thinking 2.")
+    ctrl.pushText("Answer text")
+    ctrl.pushToolUse({ id: "toolu_json_1", name: "Read", input: { path: "a.js" } })
+    ctrl.finish({
+      usage: { inputTokens: 60, outputTokens: 30, cachedReadTokens: 12, cachedWriteTokens: 4 },
+    })
+
+    assert.equal(firstFired, 1)
+    assert.equal(ctrl.isStarted(), true)
+    assert.equal(ctrl.isClosed(), true)
+
+    const resp = await ctrl.toJsonResponse("fallback-model")
+    assert.equal(resp.status, 200)
+    assert.equal(resp.headers.get("Content-Type"), "application/json")
+    const msg = await resp.json()
+    assert.equal(msg.id, ctrl.msgId)
+    assert.equal(msg.model, "opencode-acp/gemini-4-neon")
+    assert.equal(msg.stop_reason, "tool_use")
+    assert.deepEqual(msg.usage, {
+      input_tokens: 60,
+      output_tokens: 30,
+      cache_creation_input_tokens: 4,
+      cache_read_input_tokens: 12,
+    })
+    assert.equal(msg.content.length, 3)
+    assert.equal(msg.content[0].type, "thinking")
+    assert.equal(msg.content[0].thinking, "Thinking 1. Thinking 2.")
+    assert.ok(msg.content[0].signature.startsWith("oc_"))
+    assert.deepEqual(msg.content[1], { type: "text", text: "Answer text" })
+    assert.deepEqual(msg.content[2], { type: "tool_use", id: "toolu_json_1", name: "Read", input: { path: "a.js" } })
+
+    // Fallback model when controller model is empty
+    const emptyModel = makeAnthropicSseController({ model: "", inputTokens: 5, mode: "json" })
+    emptyModel.pushText("ok")
+    emptyModel.finish({ stopReason: "end_turn" })
+    const fallbackMsg = await (await emptyModel.toJsonResponse("fallback-id")).json()
+    assert.equal(fallbackMsg.model, "fallback-id")
+    assert.equal(fallbackMsg.stop_reason, "end_turn")
+
+    // Error status mapping parity in json mode
+    const errorMappings = [
+      ["authentication_error", 401],
+      ["permission_error", 403],
+      ["not_found_error", 404],
+      ["invalid_request_error", 400],
+      ["rate_limit_error", 429],
+      ["overloaded_error", 503],
+      ["api_error", 502],
+    ]
+    for (const [errType, expectedStatus] of errorMappings) {
+      const errCtrl = makeAnthropicSseController({ model: "gemini-4-neon", inputTokens: 5, mode: "json" })
+      errCtrl.pushText("partial")
+      errCtrl.fail(`failed with ${errType}`, errType)
+      const errResp = await errCtrl.toJsonResponse("gemini-4-neon")
+      assert.equal(errResp.status, expectedStatus)
+      const errBody = await errResp.json()
+      assert.equal(errBody.error.type, errType)
+    }
+  })
 })

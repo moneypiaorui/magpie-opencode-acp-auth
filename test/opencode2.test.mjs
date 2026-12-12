@@ -14,7 +14,7 @@ import opencode2Default, {
 
 describe("opencode2.mjs OpenCode 1.x -> 2.x adapter", () => {
   it("maps package names, plugin module exports, and prompt form fields accurately", () => {
-    assert.equal(opencode2Default.id, "magpie-opencode-acp-auth")
+    assert.equal(opencode2Default.id, "magpie-gemini-acp-opencode")
     assert.equal(typeof opencode2Default.setup, "function")
 
     assert.equal(packageOf(""), "aisdk:@ai-sdk/openai-compatible@2.0.41")

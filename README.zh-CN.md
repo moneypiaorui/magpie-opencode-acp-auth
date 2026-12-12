@@ -1,4 +1,4 @@
-# magpie-opencode-acp-auth
+# <img src="./assets/icon.svg" width="38" height="38" align="absmiddle" alt="magpie-gemini-acp-opencode icon" /> magpie-gemini-acp-opencode
 
 [English](./README.md) | **简体中文**
 
@@ -144,7 +144,7 @@ npm run test:live
 Client (Claude Code / OpenCode / Anthropic SDK)
    │  POST /v1/messages (Anthropic SSE / JSON)
    ▼
-Magpie Gateway ──► magpie-opencode-acp-auth (index.mjs)
+Magpie Gateway ──► magpie-gemini-acp-opencode (index.mjs)
                      ├── lib/accounts.mjs       (XDG 账号隔离、AsyncLocalStorage 上下文、OAuth 与导出解析)
                      ├── lib/anthropic.mjs      (SSE 控制器、Schema 清洗、消息摘要与历史重放)
                      ├── lib/tool-schema.mjs        (有界 Schema 展开、可空输入、Gemini 数组项和工具选择)

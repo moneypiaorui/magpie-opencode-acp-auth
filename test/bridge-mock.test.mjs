@@ -12,7 +12,7 @@ import pluginDefault, {
   resetBridgeStateForTests,
   resolveModelSpec,
 } from "../index.mjs"
-import { activeSessions } from "../lib/acp-session.mjs"
+import { activeSessions, standbyPool } from "../lib/acp-session.mjs"
 import { isKeptProfileId } from "../lib/accounts.mjs"
 import { listCachedAccountCatalogs, removeDirSafe } from "../lib/opencode-cli.mjs"
 
@@ -120,6 +120,9 @@ describe("OpencodeAcpBridgePlugin mock ACP integration", () => {
     assert.equal(pluginDefault.id, PROVIDER_ID)
     const plugin = await OpencodeAcpBridgePlugin()
     assert.equal(plugin.auth.provider, PROVIDER_ID)
+    assert.match(plugin.auth.icon, /^data:image\/svg\+xml;base64,/)
+    const pkgJson = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"))
+    assert.equal(plugin.auth.icon, pkgJson.magpie.icon)
     assert.equal(plugin.auth.cli.installed(), true)
 
     // Verify config() hook populates default provider metadata while preserving overrides
@@ -2083,6 +2086,188 @@ describe("OpencodeAcpBridgePlugin mock ACP integration", () => {
       else process.env.OPENCODE_DISABLE_FILEWATCHER = prevWatcher
       if (prevAuthCache === undefined) delete process.env.OPENCODE_ACP_AUTH_CACHE_MS
       else process.env.OPENCODE_ACP_AUTH_CACHE_MS = prevAuthCache
+    }
+  })
+
+  it("pre-warms standby in auth.loader, adopts it on first turn, replenishes standby, and overlaps stop with spawn on MCP upgrade", async () => {
+    const prevStandby = process.env.OPENCODE_ACP_STANDBY
+    process.env.OPENCODE_ACP_STANDBY = "1"
+    try {
+      const plugin = await OpencodeAcpBridgePlugin()
+      await plugin.provider.models({}, { refresh: true })
+      if (fs.existsSync(logFile)) fs.unlinkSync(logFile)
+
+      const client = await plugin.auth.loader()
+      assert.equal(standbyPool.size, 1, "auth.loader should pre-warm a standby process")
+      const standbyEntry = [...standbyPool.values()][0]
+      await standbyEntry.readyPromise
+      const standbyPid = standbyEntry.child?.pid
+      assert.ok(standbyPid, "warm standby must have a live child PID")
+
+      const headers = { "Content-Type": "application/json", "x-magpie-session": "sess-standby-e2e" }
+      const t1 = await client.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: "gemini-4-neon",
+          stream: false,
+          messages: [{ role: "user", content: "First turn via warm standby" }],
+        }),
+      })
+      assert.equal(t1.status, 200)
+      const m1 = await t1.json()
+      assert.equal(activeSessions.size, 1)
+      const adoptedSession = [...activeSessions][0]
+      assert.equal(adoptedSession.child?.pid, standbyPid, "first turn must adopt the pre-warmed standby process PID")
+      assert.equal(standbyPool.size, 1, "spawning under pool cap must replenish a new standby")
+      const nextStandby = [...standbyPool.values()][0]
+      await nextStandby.readyPromise
+      const nextStandbyPid = nextStandby.child?.pid
+      assert.notEqual(nextStandbyPid, standbyPid)
+
+      // Turn 2 adds tools -> upgrades text-only session to MCP-enabled session using replenished standby while stopping old session in parallel
+      const tools = [{ name: "Read", description: "Read file", input_schema: { type: "object", properties: { path: { type: "string" } } } }]
+      const t2 = await client.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: "gemini-4-neon",
+          stream: false,
+          tools,
+          messages: [
+            { role: "user", content: "First turn via warm standby" },
+            { role: "assistant", content: m1.content },
+            { role: "user", content: "Upgrade to MCP" },
+          ],
+        }),
+      })
+      assert.equal(t2.status, 200)
+      assert.equal(activeSessions.size, 1)
+      assert.equal([...activeSessions][0].child?.pid, nextStandbyPid, "MCP upgrade should adopt the replenished standby PID")
+      const logs = readJsonLines(logFile)
+      assert.ok(logs.some(e => e.event === "session_delete" && e.pid === standbyPid), "old session must be deleted before upgrade returns")
+
+      await resetBridgeStateForTests()
+      assert.equal(standbyPool.size, 0, "resetBridgeStateForTests must clear all standby processes")
+      assert.equal(activeSessions.size, 0)
+    } finally {
+      if (prevStandby === undefined) delete process.env.OPENCODE_ACP_STANDBY
+      else process.env.OPENCODE_ACP_STANDBY = prevStandby
+    }
+  })
+
+  it("adopts Tier 1 profile-matched standby with MCP tools across conversations and runs streaming without blocking on evicted stopTasks", async () => {
+    const prevStandby = process.env.OPENCODE_ACP_STANDBY
+    process.env.OPENCODE_ACP_STANDBY = "1"
+    try {
+      const plugin = await OpencodeAcpBridgePlugin()
+      await plugin.provider.models({}, { refresh: true })
+      if (fs.existsSync(logFile)) fs.unlinkSync(logFile)
+
+      const client = await plugin.auth.loader()
+      const tools = [
+        { name: "Read", description: "Read file", input_schema: { type: "object", properties: { path: { type: "string" } } } },
+        { name: "Grep", description: "Search", input_schema: { type: "object", properties: { pattern: { type: "string" } } } },
+      ]
+
+      // Conversation 1 spawns with tools and replenishes a profile-matched standby (same system + tools + model)
+      const c1 = await client.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-magpie-session": "sess-tier1-a" },
+        body: JSON.stringify({
+          model: "gemini-4-neon",
+          system: "Shared agent instructions",
+          stream: false,
+          tools,
+          messages: [{ role: "user", content: "Conv A hello" }],
+        }),
+      })
+      assert.equal(c1.status, 200)
+      assert.equal(standbyPool.size, 1)
+      const warmed = [...standbyPool.values()][0]
+      await warmed.readyPromise
+      const warmedPid = warmed.child?.pid
+      const warmedSessionId = warmed.sessionId
+      assert.ok(warmedPid && warmedSessionId, "replenished standby must have pre-created sessionId")
+
+      const newBeforeC2 = readJsonLines(logFile).filter(e => e.event === "session_new" && e.pid === warmedPid).length
+      assert.equal(newBeforeC2, 1, "warmed standby already ran its single session/new while idle")
+
+      // Conversation 2 (different x-magpie-session, same system + tools) hits Tier 1 -> 0 extra session/new RPC, working parallel MCP tool calls!
+      const c2 = await client.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-magpie-session": "sess-tier1-b" },
+        body: JSON.stringify({
+          model: "gemini-4-neon",
+          system: "Shared agent instructions",
+          stream: false,
+          tools,
+          messages: [{ role: "user", content: "[TEST:PARALLEL_TOOLS]" }],
+        }),
+      })
+      assert.equal(c2.status, 200)
+      const m2 = await c2.json()
+      assert.equal(m2.stop_reason, "tool_use")
+      const toolUses = m2.content.filter(b => b.type === "tool_use")
+      assert.equal(toolUses.length, 2)
+
+      const newAfterC2 = readJsonLines(logFile).filter(e => e.event === "session_new" && e.pid === warmedPid).length
+      assert.equal(newAfterC2, 1, "Tier 1 hit must not issue a second session/new RPC on the adopted standby")
+
+      const adoptedC2 = [...activeSessions].find(s => s.child?.pid === warmedPid)
+      assert.ok(adoptedC2)
+      assert.equal(adoptedC2.sessionId, warmedSessionId, "Tier 1 hit must adopt the standby sessionId directly")
+
+      // Complete tool_result continuation over persistent mux MCP channel
+      const c2Done = await client.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-magpie-session": "sess-tier1-b" },
+        body: JSON.stringify({
+          model: "gemini-4-neon",
+          system: "Shared agent instructions",
+          stream: false,
+          tools,
+          messages: [
+            { role: "user", content: "[TEST:PARALLEL_TOOLS]" },
+            { role: "assistant", content: m2.content },
+            {
+              role: "user",
+              content: toolUses.map(tu => ({
+                type: "tool_result",
+                tool_use_id: tu.id,
+                content: `mux-ok-${tu.name}`,
+              })),
+            },
+          ],
+        }),
+      })
+      assert.equal(c2Done.status, 200)
+      const m2Done = await c2Done.json()
+      assert.equal(m2Done.stop_reason, "end_turn")
+      assert.ok(m2Done.content.some(b => b.type === "text" && b.text.includes("mux-ok-Read") && b.text.includes("mux-ok-Grep")))
+
+      // Streaming turn replacing sess-tier1-a returns SSE cleanly without stalling
+      const streamResp = await client.fetch("http://opencode-acp.local/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-magpie-session": "sess-tier1-a" },
+        body: JSON.stringify({
+          model: "gemini-4-neon",
+          system: "Shared agent instructions",
+          stream: true,
+          tools,
+          messages: [{ role: "user", content: "Fresh streaming opening replacing idle slot" }],
+        }),
+      })
+      assert.equal(streamResp.status, 200)
+      const sseText = await streamResp.text()
+      assert.ok(sseText.includes("event: message_stop"))
+
+      await resetBridgeStateForTests()
+      assert.equal(standbyPool.size, 0)
+      assert.equal(activeSessions.size, 0)
+    } finally {
+      if (prevStandby === undefined) delete process.env.OPENCODE_ACP_STANDBY
+      else process.env.OPENCODE_ACP_STANDBY = prevStandby
     }
   })
 

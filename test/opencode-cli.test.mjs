@@ -15,6 +15,7 @@ import {
   FALLBACK_MODELS,
   findOpencodeCli,
   formatRpcError,
+  invalidateOpencodeCliCache,
   killProcessTree,
   killProcessTreeSync,
   LIGHTWEIGHT_OPENCODE_ENV,
@@ -27,6 +28,7 @@ import {
   removeDirSyncSafe,
   resolveCmdShim,
   stripAnsi,
+  warmWinSystemProxy,
   writeCachedCatalog,
 } from "../lib/opencode-cli.mjs"
 import * as opencodeV1 from "../opencode.mjs"
@@ -369,6 +371,49 @@ describe("lib/opencode-cli.mjs & opencode.mjs", () => {
       fs.mkdirSync(existingProfile, { recursive: true })
       assert.equal(await deleteOrphanSession(MOCK_ACP_PATH, { sessionId: "ses_not_found", accountDir: existingProfile }), true)
       assert.equal(await deleteOrphanSession(MOCK_ACP_PATH, { sessionId: "ses_delete_fail", accountDir: existingProfile }), false)
+    })
+  })
+
+  it("caches findOpencodeCli across env changes and file removal, disables LSP/formatter in isolated workspaces, and warms Windows proxy non-blocking", async () => {
+    await withTempDir("oc-cli-cache-", async dir => {
+      const binA = path.join(dir, "fake-opencode-a.mjs")
+      const binB = path.join(dir, "fake-opencode-b.mjs")
+      fs.writeFileSync(binA, "#!/usr/bin/env node\n")
+      fs.writeFileSync(binB, "#!/usr/bin/env node\n")
+
+      invalidateOpencodeCliCache()
+      await withEnv({ OPENCODE_ACP_BIN: binA, OPENCODE_BIN: null }, () => {
+        assert.equal(findOpencodeCli(), binA)
+        // Cached hit returns immediately
+        assert.equal(findOpencodeCli(), binA)
+        // Deleting the binary invalidates cached hit on next lookup
+        fs.unlinkSync(binA)
+        assert.notEqual(findOpencodeCli(), binA)
+      })
+
+      await withEnv({ OPENCODE_ACP_BIN: binB, OPENCODE_BIN: null }, () => {
+        assert.equal(findOpencodeCli(), binB)
+      })
+
+      invalidateOpencodeCliCache()
+      // warmWinSystemProxy should never throw regardless of platform or explicit proxy env
+      warmWinSystemProxy({ HTTPS_PROXY: "http://127.0.0.1:7890" })
+      warmWinSystemProxy({})
+
+      const wsDir = createIsolatedWorkspace("Test prompt")
+      const wsWithModel = createIsolatedWorkspace("Test prompt", "", { model: "google-ai-plan/gemini-3.1-pro-preview" })
+      try {
+        const cfg = JSON.parse(fs.readFileSync(path.join(wsDir, "opencode.json"), "utf8"))
+        assert.equal(cfg.lsp, false)
+        assert.equal(cfg.formatter, false)
+        assert.equal(cfg.model, undefined)
+
+        const cfgModel = JSON.parse(fs.readFileSync(path.join(wsWithModel, "opencode.json"), "utf8"))
+        assert.equal(cfgModel.model, "google-ai-plan/gemini-3.1-pro-preview")
+      } finally {
+        await removeDirSafe(wsDir)
+        await removeDirSafe(wsWithModel)
+      }
     })
   })
 })

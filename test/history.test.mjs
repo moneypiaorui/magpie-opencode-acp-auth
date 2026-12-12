@@ -59,3 +59,37 @@ test("diagnoses every incomplete tool round and detects provider changes", () =>
   assert.equal(movedOnVerdict(["a"], [assistant([call("a")]), user([result("a")]), assistant([call("foreign")])]), true)
   assert.equal(movedOnVerdict(["a"], [assistant([call("foreign")]), assistant([call("a")])]), false)
 })
+
+test("historyRows is idempotent and pre-extracted instructions match namedWorkDirectory", () => {
+  const msgs = [
+    user("Hello"),
+    assistant([call("c1", "Read", { path: "/a", undef: undefined, nested: [1, { b: 2, a: 1 }] })]),
+    user([result("c1")]),
+  ]
+  const rows = historyRows(msgs)
+  assert.equal(historyRows(rows), rows, "historyRows should return already-normalized rows in O(1)")
+  assert.equal(matchesHistory(rows, [
+    user("Hello"),
+    assistant([call("c2", "Read", { nested: [1, { a: 1, b: 2 }], path: "/a" })]),
+    user([result("c2")]),
+  ]), true)
+  assert.equal(matchesHistory(rows, [
+    user("Hello"),
+    assistant([call("c2", "Read", { nested: [1, { a: 1, b: 3 }], path: "/a" })]),
+    user([result("c2")]),
+  ]), false)
+  assert.equal(matchesHistory(rows, [
+    user("Hello"),
+    assistant([call("c2", "Read", { nested: [1, { a: 1, b: 2 }, 9], path: "/a" })]),
+    user([result("c2")]),
+  ]), false)
+
+  const body = {
+    system: "Primary working directory: /new/dir (was /old/dir)",
+    messages: [user("no rename here")],
+  }
+  assert.equal(namedWorkDirectory(body, "/new/dir"), "/old/dir")
+  assert.equal(namedWorkDirectory(body, "/new/dir", body.system), "/old/dir")
+  assert.equal(namedWorkDirectory({ messages: [user("plain message")] }, "/plain", ""), "/plain")
+})
+

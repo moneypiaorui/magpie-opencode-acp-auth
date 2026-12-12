@@ -1,4 +1,4 @@
-# magpie-opencode-acp-auth
+# <img src="./assets/icon.svg" width="38" height="38" align="absmiddle" alt="magpie-gemini-acp-opencode icon" /> magpie-gemini-acp-opencode
 
 **English** | [简体中文](./README.zh-CN.md)
 
@@ -132,7 +132,7 @@ npm run test:live
 Client (Claude Code / Anthropic SDK)
    │  POST /v1/messages (Anthropic SSE / JSON)
    ▼
-Magpie Gateway ──► magpie-opencode-acp-auth (index.mjs)
+Magpie Gateway ──► magpie-gemini-acp-opencode (index.mjs)
                      ├── lib/accounts.mjs       (XDG profile isolation, AsyncLocalStorage scope, OAuth & export parser)
                      ├── lib/anthropic.mjs      (SSE controller, schema sanitizer, digest & replay)
                      ├── lib/tool-schema.mjs        (Bounded schema expansion, nullable inputs, Gemini array items and tool choice)

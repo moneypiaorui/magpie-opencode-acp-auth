@@ -5,6 +5,7 @@ import net from "node:net"
 import os from "node:os"
 import path from "node:path"
 import { resetSessionLedgerForTests } from "../lib/session-ledger.mjs"
+import { inAccount } from "../lib/accounts.mjs"
 import {
   BridgeError,
   makeAnthropicSseController,
@@ -12,8 +13,13 @@ import {
 import {
   activeSessions,
   classifyAcpError,
+  isStandbyEnabled,
   OpencodeAcpSession,
   reapAllSessionsSync,
+  standbyPool,
+  stopAllStandby,
+  stopStandbyForAccount,
+  warmStandby,
 } from "../lib/acp-session.mjs"
 import {
   collectSseResponse,
@@ -59,7 +65,9 @@ describe("lib/acp-session.mjs unit & session lifecycle", () => {
     for (const s of [...activeSessions]) {
       await s.stop()
     }
+    await stopAllStandby()
     assert.equal(activeSessions.size, 0)
+    assert.equal(standbyPool.size, 0)
   })
 
   it("classifies ACP errors accurately into BridgeError HTTP status codes and retry headers", () => {
@@ -416,6 +424,256 @@ describe("lib/acp-session.mjs unit & session lifecycle", () => {
     assert.deepEqual(calls, [["taskkill", ["/T", "/F", "/PID", "12340", "/PID", "12341"]]])
     assert.ok(dirs.every((dir) => !fs.existsSync(dir)))
     assert.equal(activeSessions.size, 0)
+  })
+
+  it("manages warm standby adoption, account isolation, crash fallback, TTL expiry, and synchronous reaping", async () => {
+    // Default enablement: off for .mjs/.cjs/.js mock CLIs, on for native binaries, overridable by env
+    await withEnv({ OPENCODE_ACP_STANDBY: null }, () => {
+      assert.equal(isStandbyEnabled(MOCK_ACP_PATH), false)
+      assert.equal(isStandbyEnabled("/usr/local/bin/opencode"), true)
+      assert.equal(isStandbyEnabled("C:\\Program Files\\opencode\\opencode.exe"), true)
+      assert.equal(isStandbyEnabled(""), false)
+    })
+    await withEnv({ OPENCODE_ACP_STANDBY: "0" }, () => {
+      assert.equal(isStandbyEnabled("/usr/local/bin/opencode"), false)
+    })
+    await withEnv({ OPENCODE_ACP_STANDBY: "1" }, () => {
+      assert.equal(isStandbyEnabled(MOCK_ACP_PATH), true)
+    })
+
+    await withEnv({ OPENCODE_ACP_STANDBY: "1" }, async () => {
+      const findStandby = accountKey => [...standbyPool.values()].find(e => e.accountKey === accountKey)
+
+      // 1a. Tier 2 adoption: same (instructions, workDir) standby without MCP upgraded to MCP reuses child PID and workspaceDir
+      const ready1 = warmStandby(MOCK_ACP_PATH, null)
+      assert.ok(ready1)
+      assert.equal(standbyPool.size, 1)
+      assert.equal(await ready1, true)
+      const entry = findStandby("default")
+      assert.ok(entry && entry.ready && entry.child?.pid)
+      const warmPid = entry.child.pid
+      const standbyDir = entry.workspaceDir
+      assert.ok(standbyDir && fs.existsSync(standbyDir))
+
+      const tools = [{ name: "Read", description: "Read file", inputSchema: { type: "object", properties: {} } }]
+      const adopted = new OpencodeAcpSession({ cliPath: MOCK_ACP_PATH, convKey: "standby-adopt", tools })
+      await adopted.start()
+      assert.equal(standbyPool.size, 0)
+      assert.equal(adopted.child.pid, warmPid, "adopted session must reuse standby child PID")
+      assert.equal(adopted.workspaceDir, standbyDir, "Tier 2 adoption must reuse matching workspaceDir")
+      assert.equal(adopted.standbyWorkspaceDir, null)
+
+      // updateTools fast-path: same reference or identical JSON skips redundant control/update work
+      await adopted.updateTools(tools)
+      await adopted.updateTools(structuredClone(tools))
+
+      await adopted.stop()
+      assert.equal(fs.existsSync(standbyDir), false, "reused standby workspace must be removed after session stops")
+
+      // 1b. Tier 1 adoption: profile-matched standby with MCP adopts child PID, workspaceDir, sessionId, and controlPort directly
+      const tier1Profile = {
+        instructions: "Tier 1 system prompt",
+        workDir: "",
+        model: "google-ai-plan/gemini-4-neon",
+        effort: "medium",
+        thinkingEnabled: true,
+        mcpEnabled: true,
+        tools,
+      }
+      assert.equal(await warmStandby(MOCK_ACP_PATH, null, tier1Profile), true)
+      const tier1Entry = findStandby("default")
+      assert.ok(tier1Entry && tier1Entry.ready && tier1Entry.sessionId && tier1Entry.controlHost?.port)
+      const tier1Pid = tier1Entry.child.pid
+      const tier1Dir = tier1Entry.workspaceDir
+      const tier1SessionId = tier1Entry.sessionId
+      const tier1ControlPort = tier1Entry.controlHost.port
+
+      const updatedTools = [
+        ...tools,
+        { name: "Write", description: "Write file", inputSchema: { type: "object", properties: {} } },
+      ]
+      const tier1Proc = new OpencodeAcpSession({
+        cliPath: MOCK_ACP_PATH,
+        convKey: "standby-tier1",
+        instructions: tier1Profile.instructions,
+        workDir: tier1Profile.workDir,
+        tools: updatedTools,
+        initialModel: tier1Profile.model,
+      })
+      await tier1Proc.start()
+      assert.equal(tier1Proc.child.pid, tier1Pid, "Tier 1 must reuse standby child PID")
+      assert.equal(tier1Proc.workspaceDir, tier1Dir, "Tier 1 must reuse standby workspaceDir")
+      assert.equal(tier1Proc.sessionId, tier1SessionId, "Tier 1 must reuse pre-created sessionId")
+      assert.equal(tier1Proc.controlPort, tier1ControlPort, "Tier 1 must reuse pre-started MCP control port")
+      assert.deepEqual(tier1Proc.tools.map(t => t.name), ["Read", "Write"])
+      await tier1Proc.stop()
+      assert.equal(fs.existsSync(tier1Dir), false, "Tier 1 workspace must be removed on stop")
+
+      // 1c. Tier 3 adoption: different instructions keeps standby child PID, creates fresh workspaceDir, and cleans both dirs on stop
+      assert.equal(await warmStandby(MOCK_ACP_PATH, null, { instructions: "Prompt A" }), true)
+      const tier3Entry = findStandby("default")
+      const tier3Pid = tier3Entry.child.pid
+      const tier3OldDir = tier3Entry.workspaceDir
+      const tier3Proc = new OpencodeAcpSession({
+        cliPath: MOCK_ACP_PATH,
+        convKey: "standby-tier3",
+        instructions: "Prompt B",
+      })
+      await tier3Proc.start()
+      assert.equal(tier3Proc.child.pid, tier3Pid, "Tier 3 must reuse standby child PID")
+      assert.notEqual(tier3Proc.workspaceDir, tier3OldDir, "Tier 3 must allocate a fresh workspaceDir")
+      assert.equal(tier3Proc.standbyWorkspaceDir, tier3OldDir, "Tier 3 must track old standby workspaceDir for cleanup")
+      const tier3NewDir = tier3Proc.workspaceDir
+      await tier3Proc.stop()
+      assert.equal(fs.existsSync(tier3OldDir), false, "Tier 3 old standby workspace must be removed on stop")
+      assert.equal(fs.existsSync(tier3NewDir), false, "Tier 3 new workspace must be removed on stop")
+
+      // 2. Account isolation: standby warmed for profile A is not adopted by default account, and stopStandbyForAccount clears only A
+      const profDir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-standby-acct-"))
+      try {
+        const acctA = { profileId: "acct0001", dir: profDir }
+        assert.equal(await warmStandby(MOCK_ACP_PATH, acctA), true)
+        const entryA = findStandby("profile:acct0001")
+        assert.ok(entryA?.child?.pid)
+        const pidA = entryA.child.pid
+
+        // Default account starts cold without stealing profile:acct0001's standby
+        const defProc = new OpencodeAcpSession({ cliPath: MOCK_ACP_PATH, convKey: "standby-default" })
+        await defProc.start()
+        assert.notEqual(defProc.child.pid, pidA)
+        assert.ok(findStandby("profile:acct0001"))
+        await defProc.stop()
+
+        // Profile A adopts its own standby
+        await inAccount(acctA, async () => {
+          const procA = new OpencodeAcpSession({ cliPath: MOCK_ACP_PATH, convKey: "standby-acctA" })
+          await procA.start()
+          assert.equal(procA.child.pid, pidA)
+          await procA.stop()
+        })
+
+        // stopStandbyForAccount stops only that account's standby
+        await Promise.all([
+          warmStandby(MOCK_ACP_PATH, acctA),
+          warmStandby(MOCK_ACP_PATH, null),
+        ])
+        await stopStandbyForAccount("profile:acct0001")
+        assert.equal(findStandby("profile:acct0001"), undefined)
+        const entryDef = findStandby("default")
+        assert.ok(entryDef?.child?.pid)
+
+        // 3. Crashed standby falls back seamlessly to cold start
+        entryDef.child.kill("SIGKILL")
+        await waitFor(() => entryDef.dead, 2000)
+        const fallbackProc = new OpencodeAcpSession({ cliPath: MOCK_ACP_PATH, convKey: "standby-fallback" })
+        await fallbackProc.start()
+        assert.equal(fallbackProc.dead, false)
+        await fallbackProc.stop()
+
+        // 4. TTL expiry cleans up idle standby automatically
+        await withEnv({ OPENCODE_ACP_STANDBY_TTL_MS: "60" }, async () => {
+          assert.equal(await warmStandby(MOCK_ACP_PATH, null), true)
+          const expiring = findStandby("default")
+          assert.ok(expiring)
+          await waitFor(() => standbyPool.size === 0 && expiring.dead, 2000)
+          assert.equal(standbyPool.size, 0)
+        })
+
+        // 5. reapAllSessionsSync reaps standby processes and cleans standby workspace dirs
+        assert.equal(await warmStandby(MOCK_ACP_PATH, null), true)
+        const toReap = findStandby("default")
+        assert.ok(toReap)
+        const reapDir = toReap.workspaceDir
+        reapAllSessionsSync()
+        assert.equal(standbyPool.size, 0)
+        assert.equal(toReap.dead, true)
+        assert.equal(fs.existsSync(reapDir), false)
+      } finally {
+        fs.rmSync(profDir, { recursive: true, force: true })
+      }
+    })
+  })
+
+  it("supports persistent multiplexed MCP control channel (hello, list, list_done, call, cancel) and configurable batch window", async () => {
+    await withEnv({ OPENCODE_ACP_TOOL_BATCH_MS: "5" }, async () => {
+      const tools = [{ name: "Ping", description: "Ping tool", inputSchema: { type: "object", properties: {} } }]
+      const session = new OpencodeAcpSession({
+        cliPath: MOCK_ACP_PATH,
+        convKey: "mux-control",
+        tools,
+        enableMcp: true,
+      })
+      await session.start()
+      const muxSock = net.createConnection(session.controlPort, "127.0.0.1")
+      muxSock.setEncoding("utf8")
+      const incoming = []
+      const waiters = []
+      let buf = ""
+      muxSock.on("data", chunk => {
+        buf += chunk
+        let nl
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, nl).trim()
+          buf = buf.slice(nl + 1)
+          if (!line) continue
+          const msg = JSON.parse(line)
+          if (waiters.length > 0) waiters.shift()(msg)
+          else incoming.push(msg)
+        }
+      })
+      const nextMsg = () => incoming.length > 0
+        ? Promise.resolve(incoming.shift())
+        : new Promise(resolve => waiters.push(resolve))
+
+      try {
+        await new Promise((resolve, reject) => {
+          muxSock.once("connect", resolve)
+          muxSock.once("error", reject)
+        })
+        muxSock.write(JSON.stringify({ token: session.controlToken, kind: "watch", mux: true }) + "\n")
+        const hello = await nextMsg()
+        assert.deepEqual(hello, { event: "hello", mux: true })
+
+        // Multiplexed tools/list over the persistent watch socket
+        muxSock.write(JSON.stringify({ id: 1, kind: "list" }) + "\n")
+        const listRes = await nextMsg()
+        assert.equal(listRes.id, 1)
+        assert.deepEqual(listRes.result.tools.map(t => t.name), ["Ping"])
+
+        // Deterministic list_done resolves updateTools promptly
+        const nextTools = [
+          ...tools,
+          { name: "Pong", description: "Pong tool", inputSchema: { type: "object", properties: {} } },
+        ]
+        const updatePromise = session.updateTools(nextTools, { waitMs: 1000 })
+        const changed = await nextMsg()
+        assert.deepEqual(changed, { event: "tools_changed" })
+        muxSock.write(JSON.stringify({ id: 2, kind: "list" }) + "\n")
+        const listRes2 = await nextMsg()
+        assert.deepEqual(listRes2.result.tools.map(t => t.name), ["Ping", "Pong"])
+        muxSock.write(JSON.stringify({ kind: "list_done" }) + "\n")
+        assert.equal(await updatePromise, true)
+
+        // Multiplexed call with no active turn returns structured error on same socket
+        muxSock.write(JSON.stringify({ id: 3, kind: "call", name: "Ping", arguments: {} }) + "\n")
+        const noTurn = await nextMsg()
+        assert.equal(noTurn.id, 3)
+        assert.equal(noTurn.error.code, -32000)
+
+        // Multiplexed cancel removes an in-flight waiting call cleanly without closing the mux socket
+        const sse = makeAnthropicSseController({ model: "gemini-4-neon", inputTokens: 1, mode: "json" })
+        const turn = session.startTurn([{ type: "text", text: "[[SLEEP:300]]" }], [{ role: "user", content: "wait" }], sse)
+        muxSock.write(JSON.stringify({ id: 4, kind: "call", name: "Ping", arguments: { x: 1 } }) + "\n")
+        await waitFor(() => turn.waitingCalls.size === 1, 1000)
+        muxSock.write(JSON.stringify({ id: 4, kind: "cancel" }) + "\n")
+        await waitFor(() => turn.waitingCalls.size === 0, 1000)
+        assert.equal(muxSock.destroyed, false, "cancel must keep persistent mux socket open")
+        await session.cancelTurn(turn)
+      } finally {
+        muxSock.destroy()
+        await session.stop()
+      }
+    })
   })
 
 })

@@ -39,12 +39,16 @@ function closeAllControls() {
 }
 
 let watchSocket = null
+let watchMux = false
+let muxSeq = 1
+const muxPending = new Map()
 
 function closeInput() {
   if (inputClosed) return
   inputClosed = true
   inputChunks = []
   inputLength = 0
+  watchMux = false
   closeAllControls()
   watchSocket?.destroy()
 }
@@ -87,17 +91,65 @@ function configurationError() {
   return internalError("Bridge control channel is not configured")
 }
 
+function parseControlResponse(response, failure) {
+  if (!isObject(response)) return failure()
+  if (Object.hasOwn(response, "error")) {
+    const error = response.error
+    if (!isObject(error) || typeof error.code !== "number" || typeof error.message !== "string") {
+      return failure()
+    }
+    return { error }
+  }
+  if (!Object.hasOwn(response, "result")) return failure()
+  return { result: response.result }
+}
+
 function controlRequest(payload) {
+  const failure = () => ({ error: internalError("Bridge control channel failure") })
   const request = {
     socket: null,
     cancelled: false,
     settled: false,
     cancel: () => {},
+    finish: null,
     promise: null,
   }
 
+  if (watchSocket && watchMux && !watchSocket.destroyed) {
+    const muxId = muxSeq++
+    const sock = watchSocket
+    request.promise = new Promise(resolve => {
+      const finish = outcome => {
+        if (request.settled) return
+        request.settled = true
+        muxPending.delete(muxId)
+        activeControls.delete(request)
+        resolve(outcome)
+      }
+      request.finish = finish
+      request.cancel = () => {
+        if (request.settled) return
+        request.cancelled = true
+        if (!sock.destroyed && sock.writable) {
+          try {
+            sock.write(JSON.stringify({ kind: "cancel", id: muxId }) + "\n")
+          } catch {}
+        }
+        finish(failure())
+      }
+
+      muxPending.set(muxId, request)
+      activeControls.add(request)
+      try {
+        sock.write(JSON.stringify({ ...payload, id: muxId }) + "\n")
+      } catch {
+        finish(failure())
+      }
+    })
+    return request
+  }
+
   request.promise = new Promise(resolve => {
-    const failure = () => ({ error: internalError("Bridge control channel failure") })
     const finish = outcome => {
       if (request.settled) return
       request.settled = true
@@ -117,6 +169,7 @@ function controlRequest(payload) {
     let socket
     try {
       socket = net.createConnection({ host: "127.0.0.1", port: CONTROL_PORT })
+      socket.setNoDelay(true)
     } catch {
       finish(failure())
       return
@@ -154,27 +207,7 @@ function controlRequest(payload) {
         return
       }
 
-      if (!isObject(response)) {
-        finish(failure())
-        return
-      }
-
-      if (Object.hasOwn(response, "error")) {
-        const error = response.error
-        if (!isObject(error) || typeof error.code !== "number" || typeof error.message !== "string") {
-          finish(failure())
-          return
-        }
-        finish({ error })
-        return
-      }
-
-      if (!Object.hasOwn(response, "result")) {
-        finish(failure())
-        return
-      }
-
-      finish({ result: response.result })
+      finish(parseControlResponse(response, failure))
     })
 
     socket.on("error", () => finish(failure()))
@@ -189,15 +222,18 @@ function startWatch() {
   let socket
   try {
     socket = net.createConnection({ host: "127.0.0.1", port: CONTROL_PORT })
+    socket.setNoDelay(true)
   } catch {
     return
   }
   watchSocket = socket
+  watchMux = false
   socket.setEncoding("utf8")
   let buffer = ""
+  const failure = () => ({ error: internalError("Bridge control channel failure") })
   socket.on("connect", () => {
     try {
-      socket.write(JSON.stringify({ token: CONTROL_TOKEN, kind: "watch" }) + "\n")
+      socket.write(JSON.stringify({ token: CONTROL_TOKEN, kind: "watch", mux: true }) + "\n")
     } catch {}
   })
   socket.on("data", chunk => {
@@ -208,22 +244,41 @@ function startWatch() {
     }
     let newline
     while ((newline = buffer.indexOf("\n")) >= 0) {
-      const line = buffer.slice(0, newline)
+      let line = buffer.slice(0, newline)
       buffer = buffer.slice(newline + 1)
+      if (line.endsWith("\r")) line = line.slice(0, -1)
       let event
       try {
         event = JSON.parse(line)
       } catch {
         continue
       }
-      if (isObject(event) && event.event === "tools_changed") {
+      if (!isObject(event)) continue
+      if (event.event === "hello" && event.mux === true) {
+        if (watchSocket === socket) watchMux = true
+        continue
+      }
+      if (event.event === "tools_changed") {
         send({ jsonrpc: "2.0", method: "notifications/tools/list_changed" })
+        continue
+      }
+      if (Object.hasOwn(event, "id") && muxPending.has(event.id)) {
+        const pending = muxPending.get(event.id)
+        muxPending.delete(event.id)
+        pending.finish(parseControlResponse(event, failure))
       }
     }
   })
   socket.on("error", () => {})
   socket.on("close", () => {
-    if (watchSocket === socket) watchSocket = null
+    if (watchSocket === socket) {
+      watchSocket = null
+      watchMux = false
+    }
+    for (const pending of [...muxPending.values()]) {
+      pending.finish(failure())
+    }
+    muxPending.clear()
   })
 }
 
@@ -246,6 +301,11 @@ async function listTools(message, hasId) {
   if (inputClosed || !hasId) return
   if (outcome.error) sendError(message.id, outcome.error)
   else sendResult(message.id, outcome.result)
+  if (watchSocket && watchMux && !watchSocket.destroyed && watchSocket.writable) {
+    try {
+      watchSocket.write('{"kind":"list_done"}\n')
+    } catch {}
+  }
 }
 
 async function callTool(message, hasId) {

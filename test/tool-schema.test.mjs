@@ -901,3 +901,43 @@ test("recursive nullable $ref preserves [object, null] at the cycle boundary", (
   assert.match(schema.properties.head.properties.next.description, /Recursive schema/)
 })
 
+test("normalizeToolCatalog and sanitizeInputSchema cache repeated inputs without cross-mode collisions", () => {
+  const rawTools = [
+    {
+      name: "Read",
+      description: "Read a file",
+      input_schema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+    },
+    {
+      name: "Grep",
+      description: "Search files",
+      input_schema: { type: "object", properties: { query: { type: "string" } } },
+    },
+  ]
+  const first = normalizeToolCatalog(rawTools)
+  const second = normalizeToolCatalog(structuredClone(rawTools))
+  assert.equal(first, second, "identical raw tool catalog should return cached normalized array")
+  assert.equal(first.length, 2)
+
+  // Named tool_choice filtering must not collide with unfiltered cache entry or empty-name tool_choice
+  const onlyRead = normalizeToolCatalog(rawTools, { type: "tool", name: "Read" })
+  assert.equal(onlyRead.length, 1)
+  assert.equal(onlyRead[0].name, "Read")
+  assert.equal(normalizeToolCatalog(structuredClone(rawTools), { type: "tool", name: "Read" }), onlyRead)
+
+  assert.throws(
+    () => normalizeToolCatalog(rawTools, { type: "tool", name: "" }),
+    /Undeclared tool choice/,
+  )
+
+  // sanitizeInputSchema caches identical schema payloads by isRoot mode without colliding
+  const sRoot1 = sanitizeInputSchema({ type: "string", pattern: "(?=a)" }, true)
+  const sRoot2 = sanitizeInputSchema({ type: "string", pattern: "(?=a)" }, true)
+  const sLeaf = sanitizeInputSchema({ type: "string", pattern: "(?=a)" }, false)
+  assert.deepEqual(sRoot1, sRoot2)
+  assert.equal(sRoot1.type, "object")
+  assert.equal(sLeaf.type, "string")
+  assert.notEqual(sRoot1.type, sLeaf.type)
+})
+
+
